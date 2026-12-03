@@ -191,7 +191,7 @@ def arquivar(item_id: int):
     try:
         svc.arquivar(item, user)
         flash(f'“{item.titulo}” saiu da biblioteca.', 'success')
-    except PermissionError as e:
+    except (PermissionError, svc.ErroBiblioteca) as e:
         flash(str(e), 'danger')
     return _voltar()
 

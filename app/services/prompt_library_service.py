@@ -23,6 +23,7 @@ import ast
 import copy
 import io
 import json
+import logging
 import os
 import re
 import unicodedata
@@ -33,6 +34,8 @@ from app.models import (
     PromptLibraryFavorite, PromptLibraryItem, PromptLibraryVersion, User, UserMcpCall, db,
 )
 from app.utils.cnpj import cpf_valido
+
+logger = logging.getLogger(__name__)
 
 TIPOS = {'prompt': 'Prompt', 'agente': 'Agente', 'skill': 'Skill'}
 TIPO_ICONE = {'prompt': 'bi-chat-left-text', 'agente': 'bi-robot', 'skill': 'bi-box-seam'}
@@ -115,13 +118,16 @@ def slugify(titulo: str) -> str:
     return (base[:MAX_SLUG].rstrip('_') or 'prompt')
 
 
-def _comando(dados: dict, law_firm_id: int, titulo: str, atual=None) -> str:
+def _comando(dados: dict, law_firm_id: int, titulo: str, atual=None, fixo: bool = False) -> str:
     """O ``slug`` do item: o comando escolhido pela pessoa ou, sem escolha, o do título.
 
     Escolhido e ocupado é erro (a pessoa decidiu o nome); automático ganha sufixo.
     Sem escolha na edição, fica o atual: renomear o título não troca o comando
-    que as pessoas já decoraram.
+    que as pessoas já decoraram. ``fixo`` (skill sincronizada com o GitHub): o
+    comando é o nome da pasta e não muda pela Biblioteca.
     """
+    if fixo and atual is not None:
+        return atual.slug
     bruto = str(dados.get('comando') or '').strip().lstrip('/')
     # Quem cola o comando inteiro (/escritorio_prompt_x) escolheu só o "x".
     for prefixo in (PREFIXO_ESCRITORIO, PREFIXO_MEU):
@@ -187,6 +193,14 @@ def anexos(item) -> list[dict]:
     return [a for a in lista if isinstance(a, dict) and a.get('nome')]
 
 
+def _caminho_de_anexo_valido(nome: str) -> bool:
+    """Caminho relativo limpo dentro da pasta da skill: sem segmento vazio, ``.``,
+    ``..`` ou ``.git``, e nunca o próprio ``SKILL.md``."""
+    partes = nome.split('/')
+    return (len(nome) <= 200 and nome != 'SKILL.md'
+            and not any(p in ('', '.', '..', '.git') for p in partes))
+
+
 def _limpar_anexos(brutos, manter_caminho: bool = False) -> list[dict]:
     """Anexos validados. ``manter_caminho`` (skill sincronizada com o GitHub)
     guarda o caminho relativo (``teses/trajeto.md``); o resto fica com o basename."""
@@ -197,7 +211,7 @@ def _limpar_anexos(brutos, manter_caminho: bool = False) -> list[dict]:
         if manter_caminho:
             # Sem cortar: o nome é o caminho do arquivo no repositório.
             nome = bruto.strip()
-            if nome.startswith('/') or '..' in nome.split('/') or len(nome) > 200:
+            if nome and not _caminho_de_anexo_valido(nome):
                 raise ErroBiblioteca(f'Nome de anexo inválido: "{nome}".')
         else:
             nome = os.path.basename(bruto).strip()[:200]
@@ -239,10 +253,19 @@ def obter(item_id: int, user: User):
     return visiveis(user).filter(PromptLibraryItem.id == item_id).first()
 
 
+def _sincronizado(item) -> bool:
+    """Skill ligada a uma pasta do GitHub (as regras de edição são as da aprovação)."""
+    from app.services import skills_github_service  # import tardio: aquele módulo importa este
+    return skills_github_service.sincronizado(item)
+
+
 def pode_editar(item, user: User) -> bool:
     if item.law_firm_id != user.law_firm_id:
         return False
     if item.owner_id == user.id:
+        return True
+    if _sincronizado(item):
+        # Qualquer um do escritório edita; a edição de não-admin vira pedido de aprovação.
         return True
     return item.visibilidade == 'escritorio' and _eh_admin(user)
 
@@ -327,9 +350,10 @@ def _validar(dados: dict, atual=None, manter_caminho: bool = False) -> dict:
             'ferramentas_ignoradas': None if ignoradas is None else json.dumps(ignoradas_citadas, ensure_ascii=False)}
 
 
-def _validar_com_comando(dados: dict, law_firm_id: int, atual=None) -> dict:
-    v = _validar(dados, atual)
-    v['slug'] = _comando(dados, law_firm_id, v['titulo'], atual)
+def _validar_com_comando(dados: dict, law_firm_id: int, atual=None, sincronizado: bool = False) -> dict:
+    # Skill sincronizada: anexo guarda o caminho no repositório (teses/x.md) e o comando é fixo.
+    v = _validar(dados, atual, manter_caminho=sincronizado)
+    v['slug'] = _comando(dados, law_firm_id, v['titulo'], atual, fixo=sincronizado)
     return v
 
 
@@ -373,8 +397,16 @@ def criar(user: User, dados: dict, confirmar_dados: bool = False) -> PromptLibra
 
 
 def editar(item, user: User, dados: dict, confirmar_dados: bool = False) -> PromptLibraryItem:
+    """Grava a edição. Skill sincronizada com o GitHub: depois do ``commit``, o
+    envio (admin) ou o pedido de aprovação (outro usuário); o resultado fica em
+    ``item._estado_github`` para a tela."""
     _exigir_edicao(item, user)
-    v = _validar_com_comando(dados, item.law_firm_id, atual=item)
+    sincronizado = _sincronizado(item)
+    v = _validar_com_comando(dados, item.law_firm_id, atual=item, sincronizado=sincronizado)
+    if sincronizado and v['tipo'] != 'skill':
+        raise ErroBiblioteca('Esta skill está no Claude do escritório: ela continua sendo skill.')
+    if sincronizado and v['visibilidade'] != 'escritorio':
+        raise ErroBiblioteca('Para tirar a skill do Claude do escritório, use "Tornar pessoal" ou arquive.')
     mudou = _conteudo_mudou(item, v)
     # Já estava no escritório e o conteúdo não mudou: nada novo a conferir.
     _conferir_dados(v, confirmar_dados or (item.visibilidade == 'escritorio' and not mudou))
@@ -389,7 +421,19 @@ def editar(item, user: User, dados: dict, confirmar_dados: bool = False) -> Prom
         item.versao = (item.versao or 1) + 1
         _gravar_versao(item, user.id)
     db.session.commit()
+    item._estado_github = _depois_de_salvar(item, user)
     return item
+
+
+def _depois_de_salvar(item, user: User):
+    """Envio ao GitHub ou pedido de aprovação; nunca transforma o salvar em erro."""
+    from app.services import skills_github_service  # import tardio: aquele módulo importa este
+    try:
+        return skills_github_service.depois_de_salvar(item, user)
+    except Exception:
+        logger.exception('biblioteca: item %s salvo, mas a sincronização com o GitHub falhou', item.id)
+        db.session.rollback()
+        return None
 
 
 def _conteudo_mudou(item, v: dict) -> bool:
@@ -406,6 +450,19 @@ def _mudar_visibilidade(item, visibilidade: str) -> None:
 
 
 def alterar_visibilidade(item, user: User, visibilidade: str, confirmar_dados: bool = False):
+    if _sincronizado(item):
+        if visibilidade not in VISIBILIDADES:
+            raise ErroBiblioteca('Visibilidade inválida: use pessoal ou escritorio.')
+        if visibilidade == 'escritorio':
+            return item
+        # Tornar pessoal tira a skill do Claude de todos: só admin, e a pasta sai antes.
+        from app.services import skills_github_service
+        skills_github_service.despublicar_ou_erro(item, user)
+        item.owner_id = user.id  # pessoal precisa de dono: quem a tirou do escritório
+        _mudar_visibilidade(item, visibilidade)
+        item.updated_at = _agora()
+        db.session.commit()
+        return item
     if item.owner_id != user.id:
         raise PermissionError('Só quem criou o item pode compartilhá-lo ou torná-lo pessoal.')
     if visibilidade not in VISIBILIDADES:
@@ -433,7 +490,12 @@ def recomendar(item, user: User, valor: bool):
 
 
 def arquivar(item, user: User):
-    _exigir_edicao(item, user)
+    if _sincronizado(item):
+        # Arquivar tira a skill do Claude de todos: só admin, e a pasta sai antes.
+        from app.services import skills_github_service
+        skills_github_service.despublicar_ou_erro(item, user)
+    else:
+        _exigir_edicao(item, user)
     _arquivar_sem_permissao(item)
     db.session.commit()
     return item

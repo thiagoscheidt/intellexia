@@ -801,6 +801,321 @@ def test_enviar(tmp, firm, us):
         _restaurar_ambiente(anterior)
 
 
+# ── seção 6: aprovação, permissões e ganchos na Biblioteca ──────────────────
+
+def test_aprovacao(tmp, firm, us):
+    print('\n== Aprovação, permissões e ganchos na Biblioteca ==')
+    import re
+    from app.models import db, PromptLibraryGithub, PromptLibraryItem, PromptLibraryVersion
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+    from app.utils.timezone import now_sp
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def por_id(item_id):
+        db.session.expire_all()
+        return db.session.get(PromptLibraryItem, item_id)
+
+    def ligacao_do(item_id):
+        db.session.expire_all()
+        return PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, item_id=item_id).first()
+
+    def ultima_versao(item_id):
+        return (PromptLibraryVersion.query.filter_by(item_id=item_id)
+                .order_by(PromptLibraryVersion.versao.desc()).first())
+
+    def versao_plugin():
+        texto = (fx.ler_remoto(remoto, 'plugins/intellexia/.claude-plugin/plugin.json') or b'').decode()
+        m = re.search(r'"version"\s*:\s*"(\d+)\.(\d+)\.(\d+)"', texto)
+        return tuple(int(x) for x in m.groups()) if m else None
+
+    def skill_remota(pasta):
+        return (fx.ler_remoto(remoto, f'{fx.RAIZ}/{pasta}/SKILL.md') or b'').decode()
+
+    def mais(it, texto):
+        return {'corpo': it.corpo + texto}
+
+    hoje = now_sp().strftime('%d/%m/%Y')
+    admin, lawyer = us['admin'], us['lawyer']
+
+    # Caminhos de anexo de skill sincronizada: só caminho relativo limpo.
+    for ruim in ('a//b.md', './a.md', 'a/./b.md', '.git/x', 'a/.git/x', 'SKILL.md', 'a/', '../b.md', '/b.md'):
+        check(f'caminho de anexo recusado: {ruim}',
+              _levanta(svc.ErroBiblioteca, svc._limpar_anexos, [{'nome': ruim, 'conteudo': 'x'}], True))
+    check('caminho bom continua aceito', svc._limpar_anexos(
+        [{'nome': 'teses/sub/x.md', 'conteudo': 'x'}], True)[0]['nome'] == 'teses/sub/x.md')
+
+    (tmp / 'r6').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r6')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r6' / 'local')
+    os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+    try:
+        sgs.trazer()
+        fap = item('fap_juris')
+        fap_id = fap.id
+        check('qualquer usuário do escritório edita skill sincronizada', svc.pode_editar(fap, lawyer)
+              and svc.pode_editar(fap, us['lawyer2']))
+        check('nenhum pedido no começo', sgs.pedidos_pendentes(firm.id) == 0)
+
+        # Edição de não-admin: vira pedido, nada vai ao GitHub.
+        n = fx.contar_commits(remoto)
+        salvo = svc.editar(fap, lawyer, mais(fap, 'Texto do lawyer.\n'))
+        lf = ligacao_do(fap_id)
+        check('edição do lawyer: nenhum commit', fx.contar_commits(remoto) == n)
+        check('edição do lawyer vira pedido aguardando', lf.pedido_estado == 'aguardando'
+              and lf.pedido_por_id == lawyer.id and lf.pedido_em is not None
+              and getattr(salvo, '_estado_github', None) == 'aguardando', f'{lf.pedido_estado}')
+        check('pedidos_pendentes conta 1', sgs.pedidos_pendentes(firm.id) == 1)
+        check('lawyer não aprova', _levanta(PermissionError, sgs.aprovar, item('fap_juris'), lawyer))
+        check('lawyer não recusa', _levanta(PermissionError, sgs.recusar, item('fap_juris'), lawyer, 'x'))
+        check('lawyer não despublica', _levanta(PermissionError, sgs.despublicar, item('fap_juris'), lawyer))
+
+        # Pedido aguardando não sai pelo cron, mesmo com a linha pendente.
+        lf.estado = 'pendente'
+        db.session.commit()
+        sgs.enviar_pendentes()
+        check('enviar_pendentes não publica pedido aguardando', fx.contar_commits(remoto) == n
+              and 'Texto do lawyer.' not in skill_remota('fap-juris'))
+        lf = ligacao_do(fap_id)
+        lf.estado = 'ok'
+        db.session.commit()
+
+        # Aprovar envia a versão pedida.
+        estado = sgs.aprovar(item('fap_juris'), admin)
+        lf = ligacao_do(fap_id)
+        fap = item('fap_juris')
+        check('aprovar envia o texto do lawyer', estado == 'ok' and fx.contar_commits(remoto) == n + 1
+              and 'Texto do lawyer.' in skill_remota('fap-juris'), estado)
+        check('aprovado: pedido encerrado e versão publicada', lf.pedido_estado == 'nenhum'
+              and lf.versao_publicada == fap.versao and lf.decidido_por_id == admin.id
+              and lf.decidido_em is not None)
+        check('nada a aprovar depois', _levanta(svc.ErroBiblioteca, sgs.aprovar, item('fap_juris'), admin)
+              and sgs.pedidos_pendentes(firm.id) == 0)
+
+        # Recusar volta ao texto publicado numa versão nova.
+        publicado = item('fap_juris').corpo
+        n = fx.contar_commits(remoto)
+        svc.editar(item('fap_juris'), lawyer, mais(item('fap_juris'), 'Não é o padrão.\n'))
+        check('recusar exige motivo', _levanta(svc.ErroBiblioteca, sgs.recusar, item('fap_juris'), admin, '  '))
+        versao_pedida = item('fap_juris').versao
+        sgs.recusar(item('fap_juris'), admin, 'não é o padrão')
+        fap = item('fap_juris')
+        lf = ligacao_do(fap_id)
+        ult = ultima_versao(fap_id)
+        check('recusa volta ao corpo publicado', fap.corpo == publicado and fap.versao == versao_pedida + 1
+              and ult.versao == fap.versao and (ult.nota or '').startswith('Pedido recusado')
+              and 'não é o padrão' in ult.nota, f'{ult.nota}')
+        check('recusa: nenhum commit, pedido recusado com motivo', fx.contar_commits(remoto) == n
+              and lf.pedido_estado == 'recusado' and lf.motivo_recusa == 'não é o padrão'
+              and lf.decidido_por_id == admin.id)
+        check('versão recusada fica no histórico', 'Não é o padrão.' in PromptLibraryVersion.query.filter_by(
+            item_id=fap_id, versao=versao_pedida).first().corpo)
+        nv = PromptLibraryVersion.query.filter_by(law_firm_id=firm.id).count()
+        sgs.trazer()
+        check('trazer depois da recusa não vê conflito', ligacao_do(fap_id).estado == 'ok'
+              and PromptLibraryVersion.query.filter_by(law_firm_id=firm.id).count() == nv)
+
+        # Salvar de admin que envia resolve o pedido aguardando (o texto pedido foi junto).
+        svc.editar(item('fap_juris'), lawyer, mais(item('fap_juris'), 'Pedido 2.\n'))
+        n = fx.contar_commits(remoto)
+        salvo = svc.editar(item('fap_juris'), admin, mais(item('fap_juris'), 'Ajuste do admin.\n'))
+        lf = ligacao_do(fap_id)
+        check('admin salva: envia direto', getattr(salvo, '_estado_github', None) == 'ok'
+              and fx.contar_commits(remoto) == n + 1 and 'Pedido 2.' in skill_remota('fap-juris')
+              and 'Ajuste do admin.' in skill_remota('fap-juris'))
+        check('e resolve o pedido aguardando', lf.pedido_estado == 'nenhum' and lf.decidido_por_id == admin.id)
+
+        # Trocar o comando de item sincronizado: ignorado.
+        svc.editar(item('fap_juris'), admin, {'comando': 'outro_nome', 'titulo': 'FAP Juris'})
+        check('comando de item sincronizado não muda', por_id(fap_id).slug == 'fap_juris'
+              and item('outro_nome') is None)
+        check('skill sincronizada não vira prompt', _levanta(
+            svc.ErroBiblioteca, svc.editar, item('fap_juris'), admin, {'tipo': 'prompt'}))
+
+        # Erro inesperado no envio não estraga o salvar.
+        original_enviar = sgs.enviar
+
+        def enviar_quebrado(*a, **k):
+            raise RuntimeError('quebrou')
+
+        sgs.enviar = enviar_quebrado
+        try:
+            ok_salvar = True
+            try:
+                salvo = svc.editar(item('fap_juris'), admin, mais(item('fap_juris'), 'Com erro.\n'))
+            except Exception:
+                ok_salvar = False
+        finally:
+            sgs.enviar = original_enviar
+        lf = ligacao_do(fap_id)
+        check('exceção no envio: salvo e pendente', ok_salvar and 'Com erro.' in item('fap_juris').corpo
+              and lf.estado == 'pendente' and lf.mensagem, f'{lf.estado} {lf.mensagem}')
+        sgs.enviar_pendentes()
+        check('o cron publica depois', ligacao_do(fap_id).estado == 'ok' and 'Com erro.' in skill_remota('fap-juris'))
+
+        # Anexo em subpasta de skill sincronizada mantém o caminho no editar.
+        oi = item('organizacao_da_inicial')
+        oi_id = oi.id
+        anexos = svc.anexos(oi)
+        anexos[0]['conteudo'] = 'Tese de trajeto revista\n'
+        n = fx.contar_commits(remoto)
+        svc.editar(oi, admin, {'anexos': anexos})
+        oi = por_id(oi_id)
+        base = f'{fx.RAIZ}/organizacao-da-inicial'
+        check('anexo teses/trajeto.md mantém o caminho', [a['nome'] for a in svc.anexos(oi)] == ['teses/trajeto.md'],
+              str([a['nome'] for a in svc.anexos(oi)]))
+        check('remoto atualiza teses/trajeto.md sem criar trajeto.md', fx.contar_commits(remoto) == n + 1
+              and fx.ler_remoto(remoto, f'{base}/teses/trajeto.md') == b'Tese de trajeto revista\n'
+              and fx.ler_remoto(remoto, f'{base}/trajeto.md') is None)
+
+        # Pedido de skill nova (lawyer) → aprovação do admin.
+        tri = svc.criar(lawyer, {'titulo': 'Triagem', 'corpo': '# Triagem\n\nFaz a triagem.\n', 'tipo': 'skill',
+                                 'visibilidade': 'escritorio', 'descricao': 'Triagem de casos', 'comando': 'triagem'})
+        check('pedir publicação de item pessoal é erro', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao,
+              svc.criar(lawyer, {'titulo': 'P', 'corpo': 'x', 'tipo': 'skill'}), lawyer))
+        check('pedir publicação de prompt é erro', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao,
+              svc.criar(lawyer, {'titulo': 'Q', 'corpo': 'x', 'visibilidade': 'escritorio'}), lawyer))
+        n = fx.contar_commits(remoto)
+        plugin_antes = versao_plugin()
+        estado = sgs.pedir_publicacao(tri, lawyer)
+        lt = ligacao_do(tri.id)
+        check('lawyer pede: aguardando, sem commit', estado == 'aguardando' and fx.contar_commits(remoto) == n
+              and lt.pasta is None and lt.commit_sha is None and lt.pedido_por_id == lawyer.id, estado)
+        check('pedido de skill nova conta na fila e não é sincronizado', sgs.pedidos_pendentes(firm.id) == 1
+              and tri.id not in sgs.ids_sincronizados(firm.id))
+        check('pedido de skill nova segue as regras do dono', svc.pode_editar(por_id(tri.id), lawyer)
+              and not svc.pode_editar(por_id(tri.id), us['lawyer2']))
+        sgs.trazer()
+        check('trazer não mexe no pedido', ligacao_do(tri.id).pedido_estado == 'aguardando'
+              and por_id(tri.id).arquivado_em is None)
+        estado = sgs.aprovar(por_id(tri.id), admin)
+        tri = por_id(tri.id)
+        lt = ligacao_do(tri.id)
+        md = skill_remota('triagem')
+        check('aprovar publica a pasta triagem/', estado == 'ok' and fx.contar_commits(remoto) == n + 1
+              and md.startswith('---\nname: triagem\ndescription: Triagem de casos\n---\n'), md[:120])
+        check('com Versão 0.1 de hoje', f'Versão 0.1 · {hoje}' in md and 'Faz a triagem.' in md
+              and f'Versão 0.1 · {hoje}' in tri.corpo, md)
+        pv = versao_plugin()
+        check('plugin.json sobe o MINOR', pv == (plugin_antes[0], plugin_antes[1] + 1, 0), f'{plugin_antes} → {pv}')
+        check('publicada: sem dono, linha ligada', tri.owner_id is None and lt.pasta == 'triagem'
+              and lt.pedido_estado == 'nenhum' and lt.commit_sha and lt.versao_publicada == tri.versao
+              and lt.estado == 'ok' and tri.id in sgs.ids_sincronizados(firm.id))
+        nv = PromptLibraryVersion.query.filter_by(law_firm_id=firm.id).count()
+        n = fx.contar_commits(remoto)
+        sgs.trazer()
+        check('trazer depois da publicação: nada novo', PromptLibraryVersion.query.filter_by(
+            law_firm_id=firm.id).count() == nv and ligacao_do(tri.id).estado == 'ok')
+        check('reenviar sem edição: zero commits', sgs.enviar(por_id(tri.id), admin) == 'ok'
+              and fx.contar_commits(remoto) == n)
+
+        # Admin publica direto.
+        rel = svc.criar(admin, {'titulo': 'Relatório', 'corpo': 'Versão 2.0 · 01/01/2026\n\nRelata.\n',
+                                'tipo': 'skill', 'visibilidade': 'escritorio', 'comando': 'relatorio'})
+        estado = sgs.pedir_publicacao(rel, admin)
+        rel = por_id(rel.id)
+        check('admin pede: publica direto', estado == 'ok' and 'Relata.' in skill_remota('relatorio')
+              and 'Versão 2.0 · 01/01/2026' in skill_remota('relatorio') and rel.owner_id is None
+              and ligacao_do(rel.id).pasta == 'relatorio', estado)
+        check('já publicada: pedir de novo é erro', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao, rel, admin))
+
+        # Pasta já existe no GitHub: não publica por cima.
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/existente/SKILL.md': b'---\nname: existente\ndescription: x\n---\n# E\n'},
+                          'existente')
+        ex = svc.criar(admin, {'titulo': 'Existente', 'corpo': 'Meu.', 'tipo': 'skill', 'visibilidade': 'escritorio',
+                               'comando': 'existente'})
+        n = fx.contar_commits(remoto)
+        check('pasta já existe no remoto: erro', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao, ex, admin)
+              and fx.contar_commits(remoto) == n and ligacao_do(ex.id) is None)
+        svc.arquivar(por_id(ex.id), admin)
+        sgs.trazer()
+
+        # Tornar pessoal remove a pasta; o admin vira o dono.
+        check('lawyer não torna pessoal', _levanta(PermissionError, svc.alterar_visibilidade,
+                                                   por_id(rel.id), lawyer, 'pessoal'))
+        svc.alterar_visibilidade(por_id(rel.id), admin, 'pessoal')
+        rel = por_id(rel.id)
+        check('tornar pessoal remove a pasta', fx.ler_remoto(remoto, f'{fx.RAIZ}/relatorio/SKILL.md') is None
+              and rel.visibilidade == 'pessoal' and rel.owner_id == admin.id and ligacao_do(rel.id) is None)
+
+        # Despublicar que falha interrompe o arquivar.
+        os.environ['SKILLS_GIT_REMOTE'] = str(tmp / 'r6' / 'nao-existe.git')
+        os.environ['SKILLS_GIT_DIR'] = str(tmp / 'r6' / 'local-ruim')
+        try:
+            check('arquivar com remoto inacessível: erro', _levanta(svc.ErroBiblioteca, svc.arquivar,
+                                                                     por_id(fap_id), admin))
+        finally:
+            os.environ['SKILLS_GIT_REMOTE'] = str(remoto)
+            os.environ['SKILLS_GIT_DIR'] = str(tmp / 'r6' / 'local')
+        lf = ligacao_do(fap_id)
+        check('e o item continua, ligado e em dia', por_id(fap_id).arquivado_em is None and lf is not None
+              and lf.estado == 'ok' and skill_remota('fap-juris'), f'{lf and lf.estado} {lf and lf.mensagem}')
+
+        # Arquivar: só admin; remove a pasta inteira, scripts inclusive.
+        check('lawyer não arquiva sincronizada', _levanta(PermissionError, svc.arquivar, por_id(oi_id), lawyer))
+        n = fx.contar_commits(remoto)
+        pv = versao_plugin()
+        svc.arquivar(por_id(oi_id), admin)
+        check('arquivar remove a pasta (com o script)', fx.ler_remoto(remoto, f'{base}/SKILL.md') is None
+              and fx.ler_remoto(remoto, f'{base}/scripts/grifo.py') is None
+              and fx.ler_remoto(remoto, f'{base}/teses/trajeto.md') is None and fx.contar_commits(remoto) == n + 1)
+        check('com PATCH do plugin', versao_plugin() == (pv[0], pv[1], pv[2] + 1), f'{pv} → {versao_plugin()}')
+        check('item arquivado e linha apagada', por_id(oi_id).arquivado_em is not None and ligacao_do(oi_id) is None)
+        r = sgs.trazer()
+        check('trazer depois do arquivar não recria', r['novas'] == 0 and item('organizacao_da_inicial') is None, str(r))
+
+        # Review Focus 5: pasta apagada no GitHub com pedido aguardando.
+        svc.editar(item('fap_juris'), lawyer, mais(item('fap_juris'), 'Pedido antes de apagar.\n'))
+        check('pedido aguardando', ligacao_do(fap_id).pedido_estado == 'aguardando')
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/fap-juris/SKILL.md': None}, 'apaga fap-juris')
+        sgs.trazer()
+        check('pasta apagada: item arquivado, sem linha', por_id(fap_id).arquivado_em is not None
+              and ligacao_do(fap_id) is None and sgs.pedidos_pendentes(firm.id) == 0)
+        sgs.enviar_pendentes()
+        check('nenhum envio ressuscita a pasta', fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md') is None)
+
+        # Instalação só leitura (SKILLS_GIT_ENVIAR=false).
+        os.environ['SKILLS_GIT_ENVIAR'] = 'false'
+        n = fx.contar_commits(remoto)
+        cr = item('criacao')
+        salvo = svc.editar(cr, lawyer, mais(cr, 'Só leitura.\n'))
+        check('só leitura: edição do lawyer vira pedido', ligacao_do(cr.id).pedido_estado == 'aguardando'
+              and getattr(salvo, '_estado_github', None) == 'aguardando' and fx.contar_commits(remoto) == n)
+        check('só leitura: aprovar é erro', _levanta(svc.ErroBiblioteca, sgs.aprovar, item('criacao'), admin))
+        check('só leitura: despublicar é erro', _levanta(svc.ErroBiblioteca, sgs.despublicar, item('criacao'), admin))
+        check('só leitura: arquivar sincronizada é erro', _levanta(svc.ErroBiblioteca, svc.arquivar,
+                                                                    item('criacao'), admin)
+              and item('criacao') is not None)
+        check('só leitura: tornar pessoal é erro', _levanta(svc.ErroBiblioteca, svc.alterar_visibilidade,
+                                                             item('criacao'), admin, 'pessoal'))
+        nova = svc.criar(lawyer, {'titulo': 'Leitura', 'corpo': 'x', 'tipo': 'skill', 'visibilidade': 'escritorio',
+                                  'comando': 'leitura'})
+        check('só leitura: pedido do lawyer só grava', sgs.pedir_publicacao(nova, lawyer) == 'aguardando'
+              and fx.contar_commits(remoto) == n)
+        nova2 = svc.criar(admin, {'titulo': 'Leitura 2', 'corpo': 'x', 'tipo': 'skill', 'visibilidade': 'escritorio',
+                                  'comando': 'leitura_2'})
+        check('só leitura: admin pedir publicação é erro', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao,
+                                                                     nova2, admin))
+        check('só leitura: recusar funciona', sgs.recusar(item('leitura'), admin, 'não') is None
+              and ligacao_do(nova.id).pedido_estado == 'recusado')
+
+        # Recurso desligado ou outro escritório.
+        os.environ.pop('SKILLS_GIT_REMOTE')
+        check('desligado: depois_de_salvar devolve None', sgs.depois_de_salvar(item('criacao'), admin) is None)
+        check('desligado: pedir publicação é erro', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao,
+                                                              item('leitura_2'), admin))
+        os.environ['SKILLS_GIT_REMOTE'] = str(remoto)
+        os.environ['SKILLS_GIT_LAW_FIRM_ID'] = str(firm.id + 100000)
+        check('outro escritório: depois_de_salvar devolve None', sgs.depois_de_salvar(item('criacao'), admin) is None)
+        check('outro escritório: pedir publicação é erro', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao,
+                                                                     item('leitura_2'), admin))
+    finally:
+        _restaurar_ambiente(anterior)
+
+
 def main():
     test_formato()
     tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
@@ -814,6 +1129,8 @@ def main():
                 test_trazer(tmp, firm, us)
                 firm, us = _setup_db()
                 test_enviar(tmp, firm, us)
+                firm, us = _setup_db()
+                test_aprovacao(tmp, firm, us)
             finally:
                 _cleanup_db()
     finally:
