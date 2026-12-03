@@ -440,6 +440,287 @@ def test_trazer(tmp, firm, us):
     finally:
         _restaurar_ambiente(anterior)
 
+# ── seção 5: enviar da Biblioteca para o GitHub ─────────────────────────────
+
+CPF_VALIDO = '529.982.247-25'
+
+
+def _git_remoto(remoto, *args):
+    return subprocess.run(['git', '--git-dir', str(remoto), *args], capture_output=True, text=True).stdout.strip()
+
+
+def test_enviar(tmp, firm, us):
+    print('\n== Enviar da Biblioteca para o GitHub ==')
+    import threading
+    import time
+    from app.models import db, PromptLibraryGithub, PromptLibraryItem, PromptLibraryVersion
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+    from app.utils.timezone import now_sp
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def ligacao(pasta):
+        return PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, pasta=pasta).first()
+
+    def n_versoes():
+        return PromptLibraryVersion.query.filter_by(law_firm_id=firm.id).count()
+
+    def editar(slug, mudar, user_id=None):
+        it = item(slug)
+        mudar(it)
+        it.versao += 1
+        svc._gravar_versao(it, us['admin'].id if user_id is None else user_id)
+        db.session.commit()
+        return it
+
+    def mais_texto(texto):
+        return lambda it: setattr(it, 'corpo', it.corpo + texto)
+
+    def ultima_msg():
+        return _git_remoto(remoto, 'log', '-1', '--format=%s', 'main')
+
+    def ultimo_autor():
+        return _git_remoto(remoto, 'log', '-1', '--format=%an|%ae|%cn|%ce', 'main')
+
+    hoje = now_sp().strftime('%d/%m/%Y')
+    (tmp / 'r5').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r5')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r5' / 'local')
+    os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+    try:
+        cfg = sgs.configuracao()
+        check('trava ao lado da cópia', sgs._caminho_trava(cfg) == tmp / 'r5' / '.skills_github.lock',
+              str(sgs._caminho_trava(cfg)))
+        sgs.trazer()
+        n0 = fx.contar_commits(remoto)
+        fap = item('fap_juris')
+        check('ida e volta sem edição: ok sem commit', sgs.enviar(fap, us['admin']) == 'ok'
+              and fx.contar_commits(remoto) == n0)
+
+        # Edição do corpo: versão da skill e do plugin, frontmatter intocado, mensagem no formato.
+        nv = n_versoes()
+        fap = editar('fap_juris', mais_texto('\nMais texto.\n'))
+        estado = sgs.enviar(fap, us['admin'])
+        check('edição enviada: ok com 1 commit', estado == 'ok' and fx.contar_commits(remoto) == n0 + 1, estado)
+        skill = (fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md') or b'').decode()
+        check('frontmatter original (aspas simples)',
+              skill.startswith("---\nname: fap-juris\ndescription: 'Busca jurisprudência: FAP'\n---\n"), skill[:80])
+        check('versão da skill subiu com a data de hoje', f'Versão 1.3.2 · {hoje} (x) · créditos' in skill
+              and 'Mais texto.' in skill, skill)
+        fap = item('fap_juris')
+        ult = (PromptLibraryVersion.query.filter_by(item_id=fap.id)
+               .order_by(PromptLibraryVersion.versao.desc()).first())
+        check('versão nova gravada no item e na última versão, sem versão a mais',
+              'Versão 1.3.2' in fap.corpo and 'Versão 1.3.2' in ult.corpo and ult.versao == fap.versao
+              and n_versoes() == nv + 1)
+        check('plugin.json com PATCH', '"version": "1.5.8"' in (fx.ler_remoto(
+            remoto, 'plugins/intellexia/.claude-plugin/plugin.json') or b'').decode())
+        check('mensagem do commit', ultima_msg() == 'plugin 1.5.8: fap-juris v1.3.2 (Biblioteca do IntellexIA, admin 0)',
+              ultima_msg())
+        check('autor e committer = usuário', ultimo_autor() ==
+              f'admin 0|{us["admin"].email}|admin 0|{us["admin"].email}', ultimo_autor())
+        lf = ligacao('fap-juris')
+        head_remoto = _git_remoto(remoto, 'rev-parse', 'main')
+        check('linha alinhada depois do envio', lf.estado == 'ok' and lf.mensagem is None
+              and lf.commit_sha == head_remoto and lf.versao_publicada == fap.versao
+              and json.loads(lf.arquivos_json)['SKILL.md'] == _git_remoto(
+                  remoto, 'rev-parse', f'main:{fx.RAIZ}/fap-juris/SKILL.md'))
+        nv = n_versoes()
+        r = sgs.trazer()
+        check('trazer depois do envio não cria versão', n_versoes() == nv and r['atualizadas'] == 0
+              and ligacao('fap-juris').estado == 'ok', str(r))
+        check('reenviar sem edição: zero commits', sgs.enviar(item('fap_juris'), us['admin']) == 'ok'
+              and fx.contar_commits(remoto) == n0 + 1)
+
+        # Scripts e binários nunca são reescritos.
+        estado = sgs.enviar(editar('organizacao_da_inicial', mais_texto('Mais.\n')), us['admin'])
+        oi = f'{fx.RAIZ}/organizacao-da-inicial'
+        modo = _git_remoto(remoto, 'ls-tree', 'main', f'{oi}/scripts/grifo.py')
+        check('script intocado e com modo 100755', estado == 'ok'
+              and fx.ler_remoto(remoto, f'{oi}/scripts/grifo.py') == fx.GRIFO and modo.startswith('100755'), modo)
+        check('skill sem linha de versão: mensagem sem v', ultima_msg() ==
+              'plugin 1.5.9: organizacao-da-inicial (Biblioteca do IntellexIA, admin 0)', ultima_msg())
+
+        def mexe_criacao(it):
+            it.corpo = it.corpo + 'Mais.\n'
+            it.anexos_json = svc._anexos_json([{'nome': 'Modelo', 'conteudo': 'Modelo revisto\n'}])
+
+        estado = sgs.enviar(editar('criacao', mexe_criacao), us['admin'])
+        cr = f'{fx.RAIZ}/criacao'
+        check('binários intocados (docx e sem extensão)', estado == 'ok'
+              and fx.ler_remoto(remoto, f'{cr}/assets/modelo.docx') == fx.DOCX
+              and fx.ler_remoto(remoto, f'{cr}/Planilha') == fx.PLANILHA, estado)
+        check('anexo de texto editado vai', fx.ler_remoto(remoto, f'{cr}/Modelo') == b'Modelo revisto\n')
+
+        # Só o anexo mudou: commit sem tocar no SKILL.md.
+        skill_antes = fx.ler_remoto(remoto, f'{oi}/SKILL.md')
+        n = fx.contar_commits(remoto)
+        estado = sgs.enviar(editar('organizacao_da_inicial', lambda it: setattr(it, 'anexos_json', None)),
+                            us['admin'])
+        check('anexo removido some do repositório', estado == 'ok' and fx.contar_commits(remoto) == n + 1
+              and fx.ler_remoto(remoto, f'{oi}/teses/trajeto.md') is None
+              and fx.ler_remoto(remoto, f'{oi}/scripts/grifo.py') == fx.GRIFO, estado)
+        check('SKILL.md sem versão e sem mudança não é reescrito', fx.ler_remoto(remoto, f'{oi}/SKILL.md') == skill_antes)
+
+        # Branch andou em outra pasta: o envio passa.
+        fap_md = fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md').decode()
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/fap-juris/SKILL.md': fap_md.replace('Texto.', 'Texto dela.').encode()},
+                          'dela')
+        estado = sgs.enviar(editar('organizacao_da_inicial', mais_texto('De novo.\n')), us['admin'])
+        check('mudança alheia em outra pasta: ok', estado == 'ok' and b'De novo.' in fx.ler_remoto(remoto, f'{oi}/SKILL.md')
+              and b'Texto dela.' in fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md'), estado)
+
+        # Push recusado (branch andou entre o fetch e o push) → tenta de novo e passa.
+        original = sgs.RepositorioSkills.enviar
+        chamadas = []
+
+        def enviar_com_corrida(self, base, mudancas, mensagem, autor):
+            if not chamadas:
+                chamadas.append(1)
+                fx.commit_externo(remoto, {'README.md': b'corrida\n'}, 'corrida')
+            else:
+                chamadas.append(1)
+            return original(self, base, mudancas, mensagem, autor)
+
+        sgs.RepositorioSkills.enviar = enviar_com_corrida
+        try:
+            estado = sgs.enviar(editar('criacao', mais_texto('Corrida.\n')), us['admin'])
+        finally:
+            sgs.RepositorioSkills.enviar = original
+        check('push recusado é repetido sobre o head novo', estado == 'ok' and len(chamadas) == 2
+              and b'Corrida.' in fx.ler_remoto(remoto, f'{cr}/SKILL.md')
+              and fx.ler_remoto(remoto, 'README.md') == b'corrida\n', f'{estado} {chamadas}')
+
+        # A mesma pasta mudou nos dois lados: conflito, vale a do GitHub.
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/fap-juris/SKILL.md':
+                                   fap_md.replace('Texto.', 'Texto dela de novo.').encode()}, 'dela 2')
+        n = fx.contar_commits(remoto)
+        fap = editar('fap_juris', mais_texto('Minha edição.\n'))
+        versao_local = fap.versao
+        estado = sgs.enviar(fap, us['admin'])
+        fap = item('fap_juris')
+        lf = ligacao('fap-juris')
+        guardada = PromptLibraryVersion.query.filter_by(item_id=fap.id, versao=versao_local).first()
+        corpo_github = fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md').decode().split('---\n', 2)[2]
+        check('mesma pasta mudou: conflito sem commit', estado == 'conflito' and fx.contar_commits(remoto) == n, estado)
+        check('vale a do GitHub', fap.corpo == corpo_github and fap.versao == versao_local + 1)
+        check('edição guardada na versão anterior', guardada is not None and 'Minha edição.' in guardada.corpo
+              and f'versão {versao_local} do histórico' in (lf.mensagem or ''), lf.mensagem)
+
+        # CPF no texto bloqueia.
+        n = fx.contar_commits(remoto)
+        estado = sgs.enviar(editar('fap_juris', mais_texto(f'CPF {CPF_VALIDO}\n')), us['admin'])
+        lf = ligacao('fap-juris')
+        check('CPF bloqueia o envio', estado == 'erro' and fx.contar_commits(remoto) == n
+              and (lf.mensagem or '').startswith('CPF/CNPJ no texto: não enviado ao GitHub')
+              and CPF_VALIDO in item('fap_juris').corpo, f'{estado} {lf.mensagem}')
+
+        # Saída cedo do trazer não é impedida por erro de envio (só pelo do GitHub).
+        sgs.trazer()
+        contagem = []
+        original_arquivos = sgs.RepositorioSkills.arquivos
+
+        def arquivos_contados(self, commit, prefixo):
+            contagem.append(prefixo)
+            return original_arquivos(self, commit, prefixo)
+
+        sgs.RepositorioSkills.arquivos = arquivos_contados
+        try:
+            sgs.trazer()
+        finally:
+            sgs.RepositorioSkills.arquivos = original_arquivos
+        check('erro de envio (CPF) não força varredura no trazer', contagem == [], str(contagem))
+        check('e a linha continua em erro', ligacao('fap-juris').estado == 'erro')
+
+        # Publicação desligada.
+        os.environ['SKILLS_GIT_ENVIAR'] = 'false'
+        n = fx.contar_commits(remoto)
+        estado = sgs.enviar(editar('organizacao_da_inicial', mais_texto('Desligado.\n')), us['admin'])
+        check('desligado: nenhum commit', estado == 'desligado' and fx.contar_commits(remoto) == n
+              and ligacao('organizacao-da-inicial').estado == 'desligado', estado)
+        os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+        cfg = sgs.configuracao()
+
+        # Trava ocupada por outra requisição: pendente; o cron envia depois.
+        pronta, soltar = threading.Event(), threading.Event()
+
+        def segurar():
+            with sgs.trava(cfg, True):
+                pronta.set()
+                soltar.wait(30)
+
+        t = threading.Thread(target=segurar)
+        t.start()
+        pronta.wait(10)
+        try:
+            check('trava ocupada sem esperar levanta TravaOcupada',
+                  _levanta(sgs.TravaOcupada, lambda: sgs.trava(cfg, False).__enter__()))
+            estado = sgs.enviar(item('organizacao_da_inicial'), us['admin'], esperar=False)
+        finally:
+            soltar.set()
+            t.join()
+        lo = ligacao('organizacao-da-inicial')
+        check('trava ocupada: pendente sem commit', estado == 'pendente' and fx.contar_commits(remoto) == n
+              and lo.estado == 'pendente' and lo.mensagem, f'{estado} {lo.mensagem}')
+        with sgs.trava(cfg, False):  # o cron segura a trava e chama enviar_pendentes na mesma thread
+            r = sgs.enviar_pendentes()
+        check('enviar_pendentes envia', r.get('enviadas') == 1 and r.get('falhas') == 0
+              and fx.contar_commits(remoto) == n + 1 and b'Desligado.' in fx.ler_remoto(remoto, f'{oi}/SKILL.md')
+              and ligacao('organizacao-da-inicial').estado == 'ok', str(r))
+        check('autor do pendente = quem editou', ultimo_autor().startswith('admin 0|'), ultimo_autor())
+
+        # Pendente sem usuário: autor IntellexIA.
+        cr_it = editar('criacao', mais_texto('Órfão.\n'))
+        ultima = PromptLibraryVersion.query.filter_by(item_id=cr_it.id, versao=cr_it.versao).first()
+        ultima.editado_por_id = None
+        ligacao('criacao').estado = 'pendente'
+        db.session.commit()
+        r = sgs.enviar_pendentes()
+        check('pendente órfão sai como IntellexIA', r.get('enviadas') == 1
+              and ultimo_autor() == 'IntellexIA|noreply@intellexia.com.br|IntellexIA|noreply@intellexia.com.br',
+              f'{r} {ultimo_autor()}')
+
+        # Review Focus 1: push feito, banco não atualizado.
+        lo = ligacao('organizacao-da-inicial')
+        antes = (lo.arquivos_json, lo.commit_sha, lo.versao_publicada, lo.frontmatter_bruto)
+        estado = sgs.enviar(editar('organizacao_da_inicial', mais_texto('Antes da queda.\n')), us['admin'])
+        lo = ligacao('organizacao-da-inicial')
+        lo.arquivos_json, lo.commit_sha, lo.versao_publicada, lo.frontmatter_bruto = antes
+        lo.estado = 'pendente'
+        db.session.commit()
+        nv = n_versoes()
+        r = sgs.trazer()
+        lo = ligacao('organizacao-da-inicial')
+        oi_it = item('organizacao_da_inicial')
+        check('push sem banco: trazer não cria versão nem conflito', estado == 'ok' and n_versoes() == nv
+              and lo.estado == 'ok' and lo.versao_publicada == oi_it.versao
+              and lo.commit_sha == _git_remoto(remoto, 'rev-parse', 'main'), f'{lo.estado} {lo.mensagem} {r}')
+
+        # ... e com outra edição feita antes do trazer: o envio seguinte passa, sem conflito.
+        lo.arquivos_json, lo.commit_sha, lo.versao_publicada, lo.frontmatter_bruto = antes
+        db.session.commit()
+        n = fx.contar_commits(remoto)
+        estado = sgs.enviar(editar('organizacao_da_inicial', mais_texto('Depois da queda.\n')), us['admin'])
+        oi_md = fx.ler_remoto(remoto, f'{oi}/SKILL.md')
+        check('push sem banco + nova edição: envio ok', estado == 'ok' and fx.contar_commits(remoto) == n + 1
+              and b'Antes da queda.' in oi_md and b'Depois da queda.' in oi_md, estado)
+
+        # Review Focus 2: remoto inacessível ao salvar.
+        os.environ['SKILLS_GIT_REMOTE'] = str(tmp / 'r5' / 'nao-existe.git')
+        os.environ['SKILLS_GIT_DIR'] = str(tmp / 'r5' / 'local-ruim')
+        t0 = time.time()
+        estado = sgs.enviar(editar('organizacao_da_inicial', mais_texto('Sem rede.\n')), us['admin'])
+        dt = time.time() - t0
+        lo = ligacao('organizacao-da-inicial')
+        check('remoto inacessível: erro legível em menos de 15 s', estado == 'erro' and dt < 15
+              and lo.mensagem == 'Sem acesso ao repositório (chave SSH)', f'{estado} {dt:.1f}s {lo.mensagem}')
+        check('item continua salvo', 'Sem rede.' in item('organizacao_da_inicial').corpo)
+    finally:
+        _restaurar_ambiente(anterior)
+
 
 def main():
     test_formato()
@@ -452,6 +733,8 @@ def main():
             try:
                 firm, us = _setup_db()
                 test_trazer(tmp, firm, us)
+                firm, us = _setup_db()
+                test_enviar(tmp, firm, us)
             finally:
                 _cleanup_db()
     finally:

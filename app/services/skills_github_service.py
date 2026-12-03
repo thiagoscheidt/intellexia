@@ -10,9 +10,13 @@ Configuração só pelo ambiente, lida na hora da chamada (sem ``SKILLS_GIT_REMO
 ou sem ``SKILLS_GIT_LAW_FIRM_ID`` o recurso fica desligado).
 """
 
+import fcntl
 import json
 import logging
 import os
+import posixpath
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,11 +24,12 @@ from pathlib import Path
 from sqlalchemy import func
 
 from app.models import (
-    db, PromptLibraryGithub, PromptLibraryGithubControle, PromptLibraryItem, User,
+    db, PromptLibraryGithub, PromptLibraryGithubControle, PromptLibraryItem, PromptLibraryVersion, User,
 )
 from app.services import prompt_library_service as svc
 from app.services import skills_github_formato as fmt
-from app.services.skills_git_client import ErroGit, RepositorioSkills
+from app.services.skills_git_client import ErroGit, PushRecusado, RepositorioSkills, SemAcesso
+from app.utils.timezone import now_sp
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +41,14 @@ ERRO_DO_GITHUB = 'Pasta do GitHub com problema: '
 
 MENSAGEM_CONFLITO = ('Sua edição não foi publicada: a skill mudou no GitHub ao mesmo tempo. '
                      'Ela está na versão {versao} do histórico.')
+MENSAGEM_DADOS_PESSOAIS = 'CPF/CNPJ no texto: não enviado ao GitHub'
+MENSAGEM_SEM_ACESSO = 'Sem acesso ao repositório (chave SSH)'
+MENSAGEM_DESLIGADO = 'Publicação desligada neste ambiente.'
+MENSAGEM_PENDENTE = 'Envio pendente ({motivo}); o envio é tentado de novo automaticamente.'
+MENSAGEM_PASTA_APAGADA = 'A pasta foi apagada no GitHub: a skill não é publicada de novo.'
+
+AUTOR_SEM_USUARIO = ('IntellexIA', 'noreply@intellexia.com.br')
+TENTATIVAS_PUSH = 3
 
 
 @dataclass(frozen=True)
@@ -199,6 +212,49 @@ def _aplicar_do_github(item, dados: dict, link, commit: str, autor: tuple[str, s
     return gravar
 
 
+def _versao_do_envio_proprio(item, link, dados: dict) -> int | None:
+    """Versão local ainda não publicada cujo texto é exatamente o da pasta no GitHub.
+
+    É o nosso próprio ``push`` cujo registro no banco se perdeu (processo morto
+    ou tempo estourado depois do ``push``): não é mudança do GitHub, não vira
+    versão nem conflito. Arquivo só leitura que mudou desqualifica — aí alguém
+    mexeu no GitHub.
+    """
+    antigos = _mapa(link.arquivos_json)
+    novos = dados['arquivos']
+    candidatas = (PromptLibraryVersion.query
+                  .filter(PromptLibraryVersion.law_firm_id == item.law_firm_id,
+                          PromptLibraryVersion.item_id == item.id,
+                          PromptLibraryVersion.versao > (link.versao_publicada or 0))
+                  .order_by(PromptLibraryVersion.versao.desc()))
+    texto_github = ((dados['descricao'] or None), dados['corpo'], _ordenados(dados['anexos']))
+    for v in candidatas:
+        anexos_v = svc.anexos(v)
+        if ((v.descricao or None), v.corpo, _ordenados(anexos_v)) != texto_github:
+            continue
+        editaveis = {'SKILL.md'} | {a['nome'] for a in dados['anexos']} | {a['nome'] for a in anexos_v}
+        if any(antigos.get(c) != novos.get(c) for c in (set(antigos) | set(novos)) - editaveis):
+            return None
+        return v.versao
+    return None
+
+
+def _realinhar_envio_proprio(item, link, dados: dict, commit: str) -> bool:
+    """Se a pasta no GitHub é um envio nosso não registrado, só alinha a linha."""
+    publicada = _versao_do_envio_proprio(item, link, dados)
+    if publicada is None:
+        return False
+    link.arquivos_json = json.dumps(dados['arquivos'], sort_keys=True)
+    link.frontmatter_bruto = dados['frontmatter_bruto']
+    link.commit_sha = commit
+    link.versao_publicada = publicada
+    link.sincronizado_em = _agora()
+    if (item.versao or 0) <= publicada:
+        link.estado, link.mensagem = 'ok', None
+    # Com edição posterior ainda não enviada, o estado fica como estava.
+    return True
+
+
 def _criar_item(cfg: Config, dados: dict, pasta: str, slug: str, commit: str, autor: tuple[str, str]):
     agora = _agora()
     item = PromptLibraryItem(
@@ -262,6 +318,8 @@ def _pasta_ligada(repo, cfg: Config, commit: str, pasta: str, arquivos: dict, li
     dados = _ler_pasta(repo, cfg, commit, pasta, arquivos)
     autor = repo.ultimo_autor(commit, f'{cfg.pasta}/{pasta}')
     item = db.session.get(PromptLibraryItem, ligacao.item_id)
+    if _realinhar_envio_proprio(item, ligacao, dados, commit):
+        return None
     versao_antes = item.versao
     estado_antes = ligacao.estado
     # Edição salva na Biblioteca e ainda não publicada (envio pendente, bloqueado,
@@ -331,7 +389,12 @@ def trazer(cfg: Config | None = None, timeout: int = 60) -> dict:
     if controle is None:
         controle = PromptLibraryGithubControle(law_firm_id=firm)
         db.session.add(controle)
-    em_erro = PromptLibraryGithub.query.filter_by(law_firm_id=firm, estado='erro').count()
+    # Só o erro de leitura do GitHub se resolve numa rodada do trazer; erro de
+    # envio (CPF no texto, chave SSH) não justifica varrer todas as pastas.
+    em_erro = (PromptLibraryGithub.query
+               .filter(PromptLibraryGithub.law_firm_id == firm,
+                       PromptLibraryGithub.mensagem.contains(ERRO_DO_GITHUB))
+               .count())
     if controle.head == head and not controle.mensagem and not em_erro:
         controle.rodada_em = _agora()
         db.session.commit()
@@ -374,4 +437,303 @@ def trazer(cfg: Config | None = None, timeout: int = 60) -> dict:
     controle.rodada_em = _agora()
     controle.mensagem = '; '.join(resumo['erros'])[:500] or None
     db.session.commit()
+    return resumo
+
+
+# ── trava ────────────────────────────────────────────────────────────────────
+
+class TravaOcupada(Exception):
+    """Outra sincronização (cron, tela) está usando a cópia do repositório."""
+
+
+_trava_local = threading.local()
+
+
+def _caminho_trava(cfg: Config) -> Path:
+    # Ao lado da pasta das cópias (``SKILLS_GIT_DIR``): ``instance/.skills_github.lock``.
+    return cfg.local.parent.parent / '.skills_github.lock'
+
+
+@contextmanager
+def trava(cfg: Config, esperar: bool):
+    """Uma sincronização por vez na cópia do repositório (``fcntl.flock``).
+
+    Reentrante na mesma thread: o cron segura a trava e chama ``trazer`` e
+    ``enviar_pendentes`` dentro dela. Outra thread ou processo espera
+    (``esperar``) ou recebe ``TravaOcupada``.
+    """
+    caminho = _caminho_trava(cfg)
+    seguradas = getattr(_trava_local, 'seguradas', None)
+    if seguradas is None:
+        seguradas = _trava_local.seguradas = {}
+    if seguradas.get(caminho):
+        seguradas[caminho] += 1
+        try:
+            yield
+        finally:
+            seguradas[caminho] -= 1
+        return
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    with open(caminho, 'w') as arquivo:
+        try:
+            fcntl.flock(arquivo, fcntl.LOCK_EX if esperar else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise TravaOcupada('outra sincronização com o GitHub está em andamento') from None
+        seguradas[caminho] = 1
+        try:
+            yield
+        finally:
+            seguradas.pop(caminho, None)
+            fcntl.flock(arquivo, fcntl.LOCK_UN)
+
+
+# ── Biblioteca → GitHub ──────────────────────────────────────────────────────
+
+def _autor(user) -> tuple[str, str]:
+    nome = (getattr(user, 'name', None) or '').strip()
+    email = (getattr(user, 'email', None) or '').strip()
+    if not nome or not email:
+        return AUTOR_SEM_USUARIO
+    return nome, email
+
+
+def _gravar_estado(link, estado: str, mensagem: str | None) -> str:
+    link.estado = estado
+    link.mensagem = (mensagem or None) and mensagem[:500]
+    link.sincronizado_em = _agora()
+    db.session.commit()
+    return estado
+
+
+def _pendente(link, motivo: str) -> str:
+    return _gravar_estado(link, 'pendente', MENSAGEM_PENDENTE.format(motivo=motivo[:300]))
+
+
+def _nome_seguro(nome: str) -> bool:
+    partes = (nome or '').split('/')
+    return bool(nome) and not nome.startswith('/') and partes[0] != '.git' \
+        and not any(p in ('', '.', '..') for p in partes)
+
+
+def _caminho_plugin(cfg: Config) -> str:
+    # plugins/intellexia/skills → plugins/intellexia/.claude-plugin/plugin.json
+    return posixpath.join(posixpath.dirname(cfg.pasta), '.claude-plugin', 'plugin.json')
+
+
+def _corpo_publicado(item, link, corpo_head: str) -> str:
+    v = (PromptLibraryVersion.query
+         .filter_by(law_firm_id=item.law_firm_id, item_id=item.id, versao=link.versao_publicada)
+         .first()) if link.versao_publicada else None
+    return v.corpo if v is not None else corpo_head
+
+
+def _mudancas_dos_anexos(item, conteudos: dict, base: str) -> dict:
+    """Anexos de texto que mudaram, entraram ou saíram; script e binário nunca entram."""
+    mudancas = {}
+    do_item = {a['nome']: str(a.get('conteudo') or '').encode('utf-8') for a in svc.anexos(item)}
+    for nome, conteudo in do_item.items():
+        if nome == 'SKILL.md' or not _nome_seguro(nome) or not fmt.eh_editavel(nome, conteudo):
+            continue
+        if nome in conteudos and not fmt.eh_editavel(nome, conteudos[nome]):
+            continue  # o nome é de um script ou binário do GitHub: só leitura
+        if conteudos.get(nome) != conteudo:
+            mudancas[f'{base}/{nome}'] = conteudo
+    for nome, conteudo in conteudos.items():
+        if nome != 'SKILL.md' and nome not in do_item and fmt.eh_editavel(nome, conteudo):
+            mudancas[f'{base}/{nome}'] = None
+    return mudancas
+
+
+def _conflito_no_envio(repo, cfg: Config, item, link, head: str, arquivos: dict) -> str | None:
+    """A pasta mudou no GitHub desde a última sincronização: aplica a do GitHub.
+
+    Devolve ``'conflito'`` quando havia edição local não publicada; ``None``
+    quando a linha só foi alinhada (envio nosso não registrado, ou nada local a
+    perder) e o envio pode seguir.
+    """
+    dados = _ler_pasta(repo, cfg, head, link.pasta, arquivos)
+    if _realinhar_envio_proprio(item, link, dados, head):
+        return None
+    autor = repo.ultimo_autor(head, f'{cfg.pasta}/{link.pasta}')
+    versao_antes = item.versao
+    tinha_local = (item.versao or 0) > (link.versao_publicada or 0) or link.estado == 'pendente'
+    gravou = _aplicar_do_github(item, dados, link, head, autor, f'GitHub: {autor[0]}')
+    if gravou and link.pedido_estado == 'aguardando':
+        link.pedido_estado = 'superado'
+    if gravou and tinha_local:
+        link.estado = 'conflito'
+        link.mensagem = MENSAGEM_CONFLITO.format(versao=versao_antes)
+        db.session.commit()
+        return 'conflito'
+    db.session.flush()
+    return None
+
+
+def _tentar_envio(repo, cfg: Config, item, link, autor: tuple[str, str]) -> str:
+    """Uma tentativa: ``fetch``, conflito, mudanças, versões e ``push``."""
+    base = f'{cfg.pasta}/{link.pasta}'
+    head = repo.atualizar()
+    arquivos = repo.arquivos(head, base)
+    if 'SKILL.md' not in arquivos:
+        # Pasta apagada (ou esvaziada) no GitHub: a próxima rodada do trazer
+        # arquiva o item. Enviar a ressuscitaria.
+        return _gravar_estado(link, 'erro', MENSAGEM_PASTA_APAGADA)
+    if arquivos != _mapa(link.arquivos_json):
+        if _conflito_no_envio(repo, cfg, item, link, head, arquivos) == 'conflito':
+            return 'conflito'
+
+    conteudos = {c: repo.ler(head, f'{base}/{c}') for c in arquivos}
+    bruto, meta, corpo_head = fmt.separar_skill_md(conteudos['SKILL.md'].decode('utf-8'))
+    descricao_head = '' if meta.get('description') is None else str(meta.get('description')).strip()
+    descricao_mudou = (descricao_head or None) != (item.descricao or None)
+    mudancas = _mudancas_dos_anexos(item, conteudos, base)
+    if not mudancas and not descricao_mudou and corpo_head == item.corpo:
+        # Nada a publicar: zero commits.
+        link.versao_publicada = item.versao
+        return _gravar_estado(link, 'ok', None)
+
+    corpo, versao_skill = fmt.subir_versao_skill(item.corpo, _corpo_publicado(item, link, corpo_head),
+                                                 now_sp().date())
+    if corpo != item.corpo:
+        # A versão nova vai também para o item e para a última versão do
+        # histórico (sem criar outra), gravada ANTES do push: se o processo
+        # morrer depois do push, o GitHub e a Biblioteca já têm o mesmo texto.
+        item.corpo = corpo
+        ultima = (PromptLibraryVersion.query.filter_by(law_firm_id=item.law_firm_id, item_id=item.id)
+                  .order_by(PromptLibraryVersion.versao.desc()).first())
+        if ultima is not None:
+            ultima.corpo = corpo
+        db.session.commit()
+    skill_md = None
+    if descricao_mudou or corpo != corpo_head:
+        if descricao_mudou:
+            nome, descricao = meta.get('name') or link.pasta, item.descricao or ''
+        else:
+            nome, descricao = meta.get('name'), meta.get('description')
+        skill_md = fmt.montar_skill_md(bruto, meta, nome, descricao, corpo)
+        mudancas[f'{base}/SKILL.md'] = skill_md.encode('utf-8')
+
+    versao_plugin = None
+    caminho_plugin = _caminho_plugin(cfg)
+    try:
+        plugin = repo.ler(head, caminho_plugin).decode('utf-8')
+    except ErroGit:
+        plugin = None  # repositório sem plugin.json: o commit sai sem subir a versão do plugin
+    if plugin is not None:
+        plugin_novo, versao_plugin = fmt.subir_versao_plugin(plugin, skill_nova=False)
+        mudancas[caminho_plugin] = plugin_novo.encode('utf-8')
+
+    mensagem = (f'plugin {versao_plugin}: ' if versao_plugin else '') + link.pasta \
+        + (f' v{versao_skill}' if versao_skill else '') + f' (Biblioteca do IntellexIA, {autor[0]})'
+    sha = repo.enviar(head, mudancas, mensagem, autor)
+
+    link.arquivos_json = json.dumps(repo.arquivos(sha, base), sort_keys=True)
+    link.commit_sha = sha
+    link.versao_publicada = item.versao
+    if skill_md is not None:
+        link.frontmatter_bruto = fmt.separar_skill_md(skill_md)[0]
+    return _gravar_estado(link, 'ok', None)
+
+
+def _enviar_travado(item, link, user, cfg: Config, timeout: int) -> str:
+    repo = _repositorio(cfg, timeout)
+    autor = _autor(user)
+    try:
+        for _ in range(TENTATIVAS_PUSH):
+            try:
+                return _tentar_envio(repo, cfg, item, link, autor)
+            except PushRecusado:
+                db.session.rollback()
+                logger.info('skills github: push de %s recusado (branch andou); tentando de novo', link.pasta)
+        return _pendente(link, f'o GitHub recusou o envio {TENTATIVAS_PUSH} vezes')
+    except SemAcesso as e:
+        db.session.rollback()
+        logger.warning('skills github: sem acesso ao enviar %s: %s', link.pasta, e)
+        return _gravar_estado(link, 'erro', MENSAGEM_SEM_ACESSO)
+    except ErroGit as e:
+        db.session.rollback()
+        logger.warning('skills github: envio de %s pendente: %s', link.pasta, e)
+        return _pendente(link, str(e) or 'falha ao falar com o GitHub')
+    except ValueError as e:
+        # Pasta do GitHub que não dá para ler (frontmatter quebrado, limites).
+        db.session.rollback()
+        logger.warning('skills github: pasta %s ilegível no envio: %s', link.pasta, e)
+        _marcar_erro(item.law_firm_id, link.pasta, str(e))
+        return link.estado
+
+
+def _ligacao_para_envio(item, cfg: Config | None):
+    if cfg is None or item is None or item.law_firm_id != cfg.law_firm_id:
+        return None
+    if item.tipo != 'skill' or item.visibilidade != 'escritorio' or item.arquivado_em is not None:
+        return None
+    ligacao = link(item)
+    return ligacao if ligacao is not None and ligacao.pasta else None
+
+
+def enviar(item, user, cfg: Config | None = None, esperar: bool = False, timeout: int = 15) -> str:
+    """Publica no GitHub o texto da skill sincronizada (``SKILL.md`` e anexos de texto).
+
+    Chamado depois do commit do banco: o item já está salvo e nada aqui o
+    desfaz. Devolve o estado final (``ok``, ``pendente``, ``conflito``,
+    ``erro``, ``desligado``), também gravado na linha de sincronização. Requisição
+    da tela usa ``timeout=15``; o cron, 60.
+    """
+    cfg = cfg or configuracao()
+    ligacao = _ligacao_para_envio(item, cfg)
+    if ligacao is None:
+        return 'desligado'
+    if not cfg.enviar:
+        return _gravar_estado(ligacao, 'desligado', MENSAGEM_DESLIGADO)
+    achados = svc.dados_pessoais(item.descricao or '', item.corpo or '',
+                                 *[str(a.get('conteudo') or '') for a in svc.anexos(item)])
+    if achados:
+        return _gravar_estado(ligacao, 'erro', f'{MENSAGEM_DADOS_PESSOAIS} ({", ".join(achados[:3])})')
+    try:
+        with trava(cfg, esperar):
+            return _enviar_travado(item, ligacao, user, cfg, timeout)
+    except TravaOcupada:
+        db.session.rollback()
+        return _pendente(ligacao, 'outra sincronização em andamento')
+
+
+def _usuario_do_envio(ligacao) -> User | None:
+    user_id = ligacao.decidido_por_id
+    if not user_id:
+        ultima = (PromptLibraryVersion.query
+                  .filter_by(law_firm_id=ligacao.law_firm_id, item_id=ligacao.item_id)
+                  .order_by(PromptLibraryVersion.versao.desc()).first())
+        user_id = ultima.editado_por_id if ultima is not None else None
+    if not user_id:
+        return None
+    user = db.session.get(User, user_id)
+    return user if user is not None and user.law_firm_id == ligacao.law_firm_id else None
+
+
+def enviar_pendentes(cfg: Config | None = None, esperar: bool = True, timeout: int = 60) -> dict:
+    """Reenvia as skills com envio pendente (e as que pararam por falta de acesso).
+
+    Usado pelo cron e pelo "Sincronizar agora", que já seguram a trava (ela é
+    reentrante). Com ``esperar=False`` e trava ocupada por outro, levanta
+    ``TravaOcupada``.
+    """
+    cfg = cfg or configuracao()
+    resumo = {'enviadas': 0, 'falhas': 0}
+    if cfg is None or not cfg.enviar:
+        return resumo
+    with trava(cfg, esperar):
+        ids = [i for (i,) in db.session.query(PromptLibraryGithub.id).filter(
+            PromptLibraryGithub.law_firm_id == cfg.law_firm_id,
+            PromptLibraryGithub.pasta.isnot(None),
+            db.or_(PromptLibraryGithub.estado == 'pendente',
+                   db.and_(PromptLibraryGithub.estado == 'erro',
+                           PromptLibraryGithub.mensagem == MENSAGEM_SEM_ACESSO)),
+        ).order_by(PromptLibraryGithub.id)]
+        for ligacao_id in ids:
+            ligacao = db.session.get(PromptLibraryGithub, ligacao_id)
+            item = db.session.get(PromptLibraryItem, ligacao.item_id) if ligacao is not None else None
+            if _ligacao_para_envio(item, cfg) is None:
+                continue
+            estado = enviar(item, _usuario_do_envio(ligacao), cfg, esperar=True, timeout=timeout)
+            resumo['enviadas' if estado == 'ok' else 'falhas'] += 1
     return resumo
