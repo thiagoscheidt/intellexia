@@ -5,6 +5,7 @@ force push, nunca pergunta senha e nunca depende da configuração global do git
 """
 
 import os
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -15,9 +16,12 @@ _SEM_ACESSO = (
     'could not read from remote repository',
     'repository not found',
     'permission denied (publickey)',
+    'permission to',
     'authentication failed',
+    'returned error: 403',
+    'returned error: 401',
 )
-_RECUSADO = ('rejected', 'non-fast-forward', 'fetch first')
+_RECUSADO = ('non-fast-forward', '(fetch first)')
 
 
 class ErroGit(Exception):
@@ -37,6 +41,16 @@ def _resumo(stderr: bytes) -> str:
     return texto[:500]
 
 
+def classificar_erro(stderr: str):
+    """Classe de exceção para a saída de erro do git (mensagens em inglês, LC_ALL=C)."""
+    baixa = (stderr or '').lower()
+    if any(t in baixa for t in _SEM_ACESSO):
+        return SemAcesso
+    if 'remote rejected' not in baixa and any(t in baixa for t in _RECUSADO):
+        return PushRecusado
+    return ErroGit
+
+
 class RepositorioSkills:
     def __init__(self, remote: str, branch: str, local: Path, timeout: int = 60):
         self.remote = remote
@@ -45,23 +59,39 @@ class RepositorioSkills:
         self.timeout = timeout
 
     # -- execução ---------------------------------------------------------
-    def _git(self, *args, env=None, entrada=None) -> bytes:
-        e = dict(os.environ, GIT_TERMINAL_PROMPT='0')
-        e.update(env or {})
+    def _executar(self, cmd, env, entrada=None):
+        """Roda o comando num grupo de processos próprio: no tempo-limite mata o grupo
+        inteiro (ssh incluso), senão o pipe aberto por um neto travaria a leitura."""
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=env, start_new_session=True)
         try:
-            r = subprocess.run(['git', '--git-dir', str(self.local), *args],
-                               capture_output=True, timeout=self.timeout, env=e, input=entrada)
+            saida, erro = p.communicate(entrada, timeout=self.timeout)
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
             raise ErroGit(f'o GitHub não respondeu em {self.timeout} s') from None
-        if r.returncode != 0:
-            msg = _resumo(r.stderr)
-            baixa = msg.lower()
-            if any(t in baixa for t in _SEM_ACESSO):
-                raise SemAcesso(msg)
-            if any(t in baixa for t in _RECUSADO):
-                raise PushRecusado(msg)
-            raise ErroGit(msg or f'git {args[0]} falhou')
-        return r.stdout
+        return p.returncode, saida, erro
+
+    def _ambiente(self, extra=None) -> dict:
+        e = dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+        if 'GIT_SSH_COMMAND' not in e:
+            e['GIT_SSH_COMMAND'] = f'ssh -o BatchMode=yes -o ConnectTimeout={min(self.timeout, 15)}'
+        e.update(extra or {})
+        return e
+
+    def _git(self, *args, env=None, entrada=None) -> bytes:
+        rc, saida, erro = self._executar(['git', '--git-dir', str(self.local), *args],
+                                         self._ambiente(env), entrada)
+        if rc != 0:
+            msg = _resumo(erro)
+            raise classificar_erro(msg)(msg or f'git {args[0]} falhou')
+        return saida
 
     def _ref(self) -> str:
         return f'refs/remotes/origin/{self.branch}'
@@ -70,13 +100,9 @@ class RepositorioSkills:
     def atualizar(self) -> str:
         if not self.local.exists():
             self.local.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                subprocess.run(['git', 'init', '-q', '--bare', str(self.local)],
-                               capture_output=True, timeout=self.timeout, check=True)
-            except subprocess.TimeoutExpired:
-                raise ErroGit(f'o GitHub não respondeu em {self.timeout} s') from None
-            except subprocess.CalledProcessError as e:
-                raise ErroGit(_resumo(e.stderr)) from None
+            rc, _, erro = self._executar(['git', 'init', '-q', '--bare', str(self.local)], self._ambiente())
+            if rc != 0:
+                raise ErroGit(_resumo(erro))
             self._git('remote', 'add', 'origin', self.remote)
         self._git('fetch', '-q', 'origin', f'+refs/heads/{self.branch}:{self._ref()}')
         return self.head()

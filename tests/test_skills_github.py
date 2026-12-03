@@ -110,11 +110,41 @@ def test_git_client(tmp):
     check('remoto inexistente é SemAcesso', _levanta(gc.SemAcesso, ruim.atualizar))
 
 
+def test_git_robustez(tmp):
+    print('\n== Cliente git: tempo-limite e classificação ==')
+    import os
+    import time
+    falso = tmp / 'ssh_falso.sh'
+    falso.write_text('#!/bin/sh\nsleep 30\n')
+    falso.chmod(0o755)
+    anterior = os.environ.get('GIT_SSH_COMMAND')
+    os.environ['GIT_SSH_COMMAND'] = str(falso)
+    try:
+        repo = gc.RepositorioSkills('ssh://git@exemplo.invalido/x.git', 'main', tmp / 'copia3.git', timeout=2)
+        t0 = time.time()
+        levantou = _levanta(gc.ErroGit, repo.atualizar)
+        dt = time.time() - t0
+        check('tempo-limite vira ErroGit sem travar', levantou and dt < 6, f'{dt:.1f}s')
+    finally:
+        if anterior is None:
+            os.environ.pop('GIT_SSH_COMMAND', None)
+        else:
+            os.environ['GIT_SSH_COMMAND'] = anterior
+    c = gc.classificar_erro
+    check('non-fast-forward é PushRecusado', c('! [rejected] a -> main (non-fast-forward)') is gc.PushRecusado)
+    check('fetch first é PushRecusado', c('! [rejected] a -> main (fetch first)') is gc.PushRecusado)
+    check('hook recusando não é PushRecusado', c('! [remote rejected] main -> main (protected branch hook declined)') is gc.ErroGit)
+    check('403 de permissão é SemAcesso', c('remote: Permission to x/y.git denied to z') is gc.SemAcesso)
+    check('HTTP 403 é SemAcesso', c('The requested URL returned error: 403') is gc.SemAcesso)
+    check('publickey é SemAcesso', c('git@github.com: Permission denied (publickey).') is gc.SemAcesso)
+
+
 def main():
     test_formato()
     tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
     try:
         test_git_client(tmp)
+        test_git_robustez(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if _falhas:
