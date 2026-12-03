@@ -420,16 +420,22 @@ def editar(item, user: User, dados: dict, confirmar_dados: bool = False) -> Prom
     if mudou:
         item.versao = (item.versao or 1) + 1
         _gravar_versao(item, user.id)
+        if not _eh_admin(user):
+            # Skill no Claude do escritório: a edição vira pedido de aprovação
+            # no mesmo commit da versão (o cron nunca a vê sem o pedido).
+            from app.services import skills_github_service  # import tardio
+            skills_github_service.marcar_pedido(item, user)
+    versao_salva = item.versao
     db.session.commit()
-    item._estado_github = _depois_de_salvar(item, user)
+    item._estado_github = _depois_de_salvar(item, user, versao_salva)
     return item
 
 
-def _depois_de_salvar(item, user: User):
+def _depois_de_salvar(item, user: User, versao: int):
     """Envio ao GitHub ou pedido de aprovação; nunca transforma o salvar em erro."""
     from app.services import skills_github_service  # import tardio: aquele módulo importa este
     try:
-        return skills_github_service.depois_de_salvar(item, user)
+        return skills_github_service.depois_de_salvar(item, user, versao)
     except Exception:
         logger.exception('biblioteca: item %s salvo, mas a sincronização com o GitHub falhou', item.id)
         db.session.rollback()

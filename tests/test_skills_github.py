@@ -928,6 +928,154 @@ def test_aprovacao(tmp, firm, us):
               and 'Ajuste do admin.' in skill_remota('fap-juris'))
         check('e resolve o pedido aguardando', lf.pedido_estado == 'nenhum' and lf.decidido_por_id == admin.id)
 
+        # ── Fix I-1/I-2: nenhum texto de não-admin vai ao GitHub sem decisão de admin ──
+        import threading
+        from sqlalchemy import event
+        from app.models import User
+        from main import app
+
+        def salvar_em_paralelo(item_id, texto, user_id=None):
+            """O lawyer salva por outra requisição (thread com a própria sessão), pelo svc.editar real."""
+            erros = []
+
+            def corre():
+                with app.app_context():
+                    try:
+                        it = db.session.get(PromptLibraryItem, item_id)
+                        u = db.session.get(User, user_id or lawyer.id)
+                        svc.editar(it, u, {'corpo': it.corpo + texto})
+                    except Exception as e:  # noqa: BLE001
+                        erros.append(e)
+                    finally:
+                        db.session.remove()
+
+            t = threading.Thread(target=corre)
+            t.start()
+            t.join(60)
+            return erros
+
+        def no_push(item_id, texto):
+            """Troca RepositorioSkills.enviar: o lawyer salva no meio do push (uma vez)."""
+            original = sgs.RepositorioSkills.enviar
+            feito = []
+
+            def enviar_com_edicao(self, base, mudancas, mensagem, autor):
+                if not feito:
+                    feito.extend(salvar_em_paralelo(item_id, texto) or ['ok'])
+                return original(self, base, mudancas, mensagem, autor)
+            sgs.RepositorioSkills.enviar = enviar_com_edicao
+            return original, feito
+
+        # I-2a: a versão do lawyer e o pedido saem no mesmo commit.
+        commits = []
+        sessao = db.session()
+
+        def contar_commit(_s):
+            commits.append(1)
+        event.listen(sessao, 'after_commit', contar_commit)
+        original_hook = sgs.depois_de_salvar
+        visto_no_gancho = {}
+
+        def gancho(item_, user_, versao=None):
+            visto_no_gancho['commits'] = len(commits)
+            from sqlalchemy.orm import Session
+            with Session(db.engine) as s2:
+                lg2 = s2.query(PromptLibraryGithub).filter_by(law_firm_id=firm.id, item_id=fap_id).one()
+                visto_no_gancho['pedido'] = lg2.pedido_estado
+                visto_no_gancho['versao'] = s2.get(PromptLibraryItem, fap_id).versao
+            return original_hook(item_, user_, versao)
+
+        sgs.depois_de_salvar = gancho
+        try:
+            salvo = svc.editar(item('fap_juris'), lawyer, mais(item('fap_juris'), 'Atômico.\n'))
+        finally:
+            sgs.depois_de_salvar = original_hook
+            event.remove(sessao, 'after_commit', contar_commit)
+        check('I-2a: versão do lawyer e pedido no mesmo commit', visto_no_gancho.get('commits') == 1
+              and visto_no_gancho.get('pedido') == 'aguardando' and visto_no_gancho.get('versao') == salvo.versao,
+              str(visto_no_gancho))
+
+        # aprovar com a versão vista: o lawyer editou de novo depois → recusa, nada enviado.
+        versao_vista = item('fap_juris').versao
+        svc.editar(item('fap_juris'), lawyer, mais(item('fap_juris'), 'Depois de aberto.\n'))
+        n = fx.contar_commits(remoto)
+        check('aprovar com versão velha: erro', _levanta(svc.ErroBiblioteca, sgs.aprovar, item('fap_juris'), admin,
+                                                         versao_vista))
+        check('e nada foi ao GitHub', fx.contar_commits(remoto) == n and 'Depois de aberto.' not in skill_remota('fap-juris')
+              and ligacao_do(fap_id).pedido_estado == 'aguardando')
+
+        # Lawyer salva entre a conferência do aprovar e o retrato do envio: nada é enviado.
+        original_atualizar = sgs.RepositorioSkills.atualizar
+        antes_do_retrato = []
+
+        def atualizar_com_edicao(self):
+            if not antes_do_retrato:
+                antes_do_retrato.extend(salvar_em_paralelo(fap_id, 'Antes do retrato.\n') or ['ok'])
+            return original_atualizar(self)
+
+        sgs.RepositorioSkills.atualizar = atualizar_com_edicao
+        try:
+            levantou = _levanta(svc.ErroBiblioteca, sgs.aprovar, item('fap_juris'), admin, item('fap_juris').versao)
+        finally:
+            sgs.RepositorioSkills.atualizar = original_atualizar
+        check('edição antes do retrato: aprovar recusa sem enviar', antes_do_retrato == ['ok'] and levantou
+              and fx.contar_commits(remoto) == n and 'Antes do retrato.' not in skill_remota('fap-juris')
+              and ligacao_do(fap_id).pedido_estado == 'aguardando', str(antes_do_retrato))
+
+        # Lawyer salva no meio do push do aprovar: vai o aprovado, a edição nova continua aguardando.
+        versao_aprovada = item('fap_juris').versao
+        original, feito = no_push(fap_id, 'No meio do push.\n')
+        try:
+            estado = sgs.aprovar(item('fap_juris'), admin, versao_aprovada)
+        finally:
+            sgs.RepositorioSkills.enviar = original
+        lf = ligacao_do(fap_id)
+        check('push do aprovar com edição no meio: vai o aprovado', feito == ['ok'] and fx.contar_commits(remoto) == n + 1
+              and 'Antes do retrato.' in skill_remota('fap-juris') and 'No meio do push.' not in skill_remota('fap-juris')
+              and lf.versao_publicada == versao_aprovada, f'{estado} {feito}')
+        check('e a edição do meio continua aguardando', lf.pedido_estado == 'aguardando'
+              and lf.pedido_por_id == lawyer.id and item('fap_juris').versao == versao_aprovada + 1
+              and lf.estado == 'ok', f'{lf.pedido_estado} {lf.estado} {lf.mensagem}')
+        sgs.enviar_pendentes()
+        check('o cron não envia a edição do meio', 'No meio do push.' not in skill_remota('fap-juris')
+              and fx.contar_commits(remoto) == n + 1)
+
+        # O mesmo no salvar do admin (ruling 3): só encerra o pedido se nada mais novo ficou sem revisão.
+        n = fx.contar_commits(remoto)
+        original, feito = no_push(fap_id, 'Lawyer no push do admin.\n')
+        try:
+            salvo = svc.editar(item('fap_juris'), admin, mais(item('fap_juris'), 'Admin salva.\n'))
+        finally:
+            sgs.RepositorioSkills.enviar = original
+        lf = ligacao_do(fap_id)
+        check('salvar do admin com edição no meio: vai o do admin', feito == ['ok'] and fx.contar_commits(remoto) == n + 1
+              and 'Admin salva.' in skill_remota('fap-juris')
+              and 'Lawyer no push do admin.' not in skill_remota('fap-juris'), str(feito))
+        check('e o pedido do lawyer continua na fila', lf.pedido_estado == 'aguardando'
+              and sgs.pedidos_pendentes(firm.id) >= 1, f'{lf.pedido_estado}')
+        sgs.enviar_pendentes()
+        check('o cron não envia a edição do lawyer', 'Lawyer no push do admin.' not in skill_remota('fap-juris'))
+        estado = sgs.aprovar(item('fap_juris'), admin, item('fap_juris').versao)
+        lf = ligacao_do(fap_id)
+        check('aprovada depois, sai e encerra', estado == 'ok' and 'Lawyer no push do admin.' in skill_remota('fap-juris')
+              and lf.pedido_estado == 'nenhum', estado)
+
+        # Aprovação que não chega ao GitHub: o pedido continua e a mensagem não promete o cron.
+        svc.editar(item('fap_juris'), lawyer, mais(item('fap_juris'), 'Sem rede na aprovação.\n'))
+        os.environ['SKILLS_GIT_REMOTE'] = str(tmp / 'r6' / 'nao-existe.git')
+        os.environ['SKILLS_GIT_DIR'] = str(tmp / 'r6' / 'local-ruim')
+        try:
+            estado = sgs.aprovar(item('fap_juris'), admin, item('fap_juris').versao)
+        finally:
+            os.environ['SKILLS_GIT_REMOTE'] = str(remoto)
+            os.environ['SKILLS_GIT_DIR'] = str(tmp / 'r6' / 'local')
+        lf = ligacao_do(fap_id)
+        check('aprovação sem rede: pedido continua aguardando', estado == 'erro' and lf.pedido_estado == 'aguardando'
+              and 'aguardando aprovação' in (lf.mensagem or ''), f'{estado} {lf.mensagem}')
+        estado = sgs.aprovar(item('fap_juris'), admin, item('fap_juris').versao)
+        check('aprovar de novo envia', estado == 'ok' and 'Sem rede na aprovação.' in skill_remota('fap-juris')
+              and ligacao_do(fap_id).pedido_estado == 'nenhum' and ligacao_do(fap_id).estado == 'ok', estado)
+
         # Trocar o comando de item sincronizado: ignorado.
         svc.editar(item('fap_juris'), admin, {'comando': 'outro_nome', 'titulo': 'FAP Juris'})
         check('comando de item sincronizado não muda', por_id(fap_id).slug == 'fap_juris'
@@ -1011,6 +1159,31 @@ def test_aprovacao(tmp, firm, us):
             law_firm_id=firm.id).count() == nv and ligacao_do(tri.id).estado == 'ok')
         check('reenviar sem edição: zero commits', sgs.enviar(por_id(tri.id), admin) == 'ok'
               and fx.contar_commits(remoto) == n)
+
+        # Fix I-2b: o dono salva no meio do push da publicação de skill nova.
+        meio = svc.criar(lawyer, {'titulo': 'Meio', 'corpo': '# Meio\n\nVersão 1.0 · 01/12/2026\n\nOriginal.\n',
+                                  'tipo': 'skill', 'visibilidade': 'escritorio', 'comando': 'meio'})
+        meio_id = meio.id
+        sgs.pedir_publicacao(meio, lawyer)
+        n = fx.contar_commits(remoto)
+        original, feito = no_push(meio_id, 'Edição no meio da publicação.\n')
+        try:
+            estado = sgs.aprovar(por_id(meio_id), admin, por_id(meio_id).versao)
+        finally:
+            sgs.RepositorioSkills.enviar = original
+        lm = ligacao_do(meio_id)
+        check('publicação com edição no meio: vai o aprovado', feito == ['ok'] and estado == 'ok'
+              and 'Original.' in skill_remota('meio') and 'Edição no meio' not in skill_remota('meio')
+              and lm.pasta == 'meio' and fx.contar_commits(remoto) == n + 1, f'{estado} {feito}')
+        check('e a edição do meio vira pedido aguardando', lm.pedido_estado == 'aguardando'
+              and lm.pedido_por_id == lawyer.id and lm.versao_publicada == por_id(meio_id).versao - 1,
+              f'{lm.pedido_estado} {lm.pedido_por_id}')
+        sgs.enviar_pendentes()
+        check('o cron não envia a edição do meio da publicação', 'Edição no meio' not in skill_remota('meio')
+              and fx.contar_commits(remoto) == n + 1)
+        sgs.recusar(por_id(meio_id), admin, 'fica a publicada')
+        check('recusada, volta ao texto publicado', 'Edição no meio' not in por_id(meio_id).corpo
+              and ligacao_do(meio_id).pedido_estado == 'recusado')
 
         # Admin publica direto.
         rel = svc.criar(admin, {'titulo': 'Relatório', 'corpo': 'Versão 2.0 · 01/01/2026\n\nRelata.\n',

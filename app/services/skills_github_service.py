@@ -644,11 +644,14 @@ def _commitar(repo, cfg: Config, head: str, mudancas: dict, rotulo: str, autor: 
     return repo.enviar(head, mudancas, mensagem, autor)
 
 
-def _tentar_envio(repo, cfg: Config, item, link, autor: tuple[str, str]) -> str:
+def _tentar_envio(repo, cfg: Config, item, link, autor: tuple[str, str],
+                  versao_aprovada: int | None = None) -> str:
     """Uma tentativa: ``fetch``, conflito, mudanças, versões e ``push``.
 
     O texto enviado é um retrato do item (``versao_enviada``): outra edição
-    salva no meio do envio nunca é sobrescrita nem dada como publicada.
+    salva no meio do envio nunca é sobrescrita nem dada como publicada. Com
+    pedido aguardando aprovação, o retrato só sai se for a ``versao_aprovada``
+    (a que o admin aprovou ou salvou); senão nada é enviado (``'aguardando'``).
     """
     base = f'{cfg.pasta}/{link.pasta}'
     db.session.refresh(item)
@@ -663,9 +666,17 @@ def _tentar_envio(repo, cfg: Config, item, link, autor: tuple[str, str]) -> str:
             return 'conflito'
 
     # Retrato do item: depois de qualquer commit desta função o objeto é
-    # relido do banco e pode já trazer uma edição posterior.
+    # relido do banco e pode já trazer uma edição posterior. O commit grava o
+    # alinhamento de _conflito_no_envio/_realinhar_envio_proprio e abre uma
+    # transação nova: item e linha são lidos juntos e atuais (o salvar de
+    # não-admin grava a versão e o pedido no mesmo commit).
+    db.session.commit()
+    db.session.refresh(item)
+    db.session.refresh(link)
     item_id, law_firm_id = item.id, item.law_firm_id
     versao_enviada, corpo_item, descricao_item = item.versao, item.corpo, item.descricao
+    if link.pedido_estado == 'aguardando' and versao_enviada != versao_aprovada:
+        return 'aguardando'
     anexos_item = svc.anexos(item)
     if svc.dados_pessoais(descricao_item or '', corpo_item or '',
                           *[str(a.get('conteudo') or '') for a in anexos_item]):
@@ -757,13 +768,16 @@ def _ligacao_para_envio(item, cfg: Config | None):
     return ligacao if ligacao is not None and ligacao.pasta else None
 
 
-def enviar(item, user, cfg: Config | None = None, esperar: bool = False, timeout: int = 15) -> str:
+def enviar(item, user, cfg: Config | None = None, esperar: bool = False, timeout: int = 15,
+           versao_aprovada: int | None = None) -> str:
     """Publica no GitHub o texto da skill sincronizada (``SKILL.md`` e anexos de texto).
 
     Chamado depois do commit do banco: o item já está salvo e nada aqui o
     desfaz. Devolve o estado final (``ok``, ``pendente``, ``conflito``,
     ``erro``, ``desligado``), também gravado na linha de sincronização. Requisição
-    da tela usa ``timeout=15``; o cron, 60.
+    da tela usa ``timeout=15``; o cron, 60. Com pedido aguardando aprovação,
+    só envia se o item estiver na ``versao_aprovada``; senão devolve
+    ``'aguardando'`` sem enviar nada.
     """
     cfg = cfg or configuracao()
     ligacao = _ligacao_para_envio(item, cfg)
@@ -775,7 +789,8 @@ def enviar(item, user, cfg: Config | None = None, esperar: bool = False, timeout
                                  *[str(a.get('conteudo') or '') for a in svc.anexos(item)])
     if achados:
         return _gravar_estado(ligacao, 'erro', f'{MENSAGEM_DADOS_PESSOAIS} ({", ".join(achados[:3])})')
-    return _executar(item, ligacao, user, cfg, esperar, timeout)
+    return _executar(item, ligacao, user, cfg, esperar, timeout,
+                     tentar=lambda r, c, i, lg, a: _tentar_envio(r, c, i, lg, a, versao_aprovada))
 
 
 def _usuario_do_envio(ligacao) -> User | None:
@@ -875,9 +890,9 @@ def _exigir_skill_do_escritorio(item) -> None:
         raise svc.ErroBiblioteca('Só skills compartilhadas com o escritório vão para o Claude do escritório.')
 
 
-def _abrir_pedido(ligacao, user) -> None:
+def _abrir_pedido(ligacao, user_id: int | None) -> None:
     ligacao.pedido_estado = 'aguardando'
-    ligacao.pedido_por_id = user.id
+    ligacao.pedido_por_id = user_id
     ligacao.pedido_em = _agora()
     ligacao.decidido_por_id = None
     ligacao.decidido_em = None
@@ -903,14 +918,78 @@ def _motivo_da_falha(ligacao) -> str:
     return mensagem or 'falha ao falar com o GitHub'
 
 
+MENSAGEM_APROVACAO_NAO_ENVIADA = ('Não enviado ({motivo}). A skill tem alteração aguardando aprovação: '
+                                  'ela só vai ao GitHub quando um admin aprovar.')
+MENSAGEM_MUDOU_DEPOIS = ('A skill mudou depois que você abriu o pedido (agora está na versão {versao}). '
+                         'Revise a diferença de novo antes de aprovar.')
+
+
+def marcar_pedido(item, user) -> bool:
+    """No salvar de não-admin, antes do ``commit`` do item: "Alteração aguardando
+    aprovação" na mesma transação da versão nova, para o cron nunca ver a versão
+    do não-admin como a mais nova numa linha que pode ser enviada.
+
+    ``UPDATE`` direto (avaliado na hora, com a trava da linha): pega também a
+    linha que uma publicação em andamento acabou de ligar à pasta. Não mexe em
+    pedido de skill nova já recusado ou superado. Não faz ``commit``.
+    """
+    if svc._eh_admin(user) or item.tipo != 'skill' or item.visibilidade != 'escritorio':
+        return False
+    if not ativo_para(item.law_firm_id):
+        return False
+    db.session.flush()  # a versão nova primeiro: a linha do item é travada antes da ligação
+    alteradas = (PromptLibraryGithub.query
+                 .filter(PromptLibraryGithub.law_firm_id == item.law_firm_id,
+                         PromptLibraryGithub.item_id == item.id,
+                         db.or_(PromptLibraryGithub.pasta.isnot(None),
+                                PromptLibraryGithub.pedido_estado.in_(('aguardando', 'nenhum'))))
+                 .update({'pedido_estado': 'aguardando', 'pedido_por_id': user.id, 'pedido_em': _agora(),
+                          'decidido_por_id': None, 'decidido_em': None, 'motivo_recusa': None},
+                         synchronize_session=False))
+    return alteradas > 0
+
+
+def _ultimo_editor(law_firm_id: int, item_id: int) -> int | None:
+    ultima = (PromptLibraryVersion.query.filter_by(law_firm_id=law_firm_id, item_id=item_id)
+              .order_by(PromptLibraryVersion.versao.desc()).first())
+    return ultima.editado_por_id if ultima is not None else None
+
+
+def _resolver_pedido(item_id: int, ligacao_id: int, admin, versao_aprovada: int) -> None:
+    """Depois de um envio aprovado por admin: encerra o pedido aguardando só se o
+    que foi ao GitHub alcança a versão atual do item (nenhuma edição mais nova
+    sem revisão). Item e linha travados, nessa ordem (a mesma do salvar)."""
+    db.session.commit()
+    atual = (db.session.query(PromptLibraryItem.versao).filter(PromptLibraryItem.id == item_id)
+             .with_for_update().scalar())
+    ligacao = (PromptLibraryGithub.query.filter_by(id=ligacao_id)
+               .populate_existing().with_for_update().first())
+    if ligacao is None or ligacao.pedido_estado != 'aguardando':
+        db.session.commit()
+        return
+    publicada = ligacao.versao_publicada or 0
+    if publicada >= (atual or 0):
+        _decidir(ligacao, admin, 'nenhum')
+    elif publicada >= versao_aprovada:
+        # O aprovado foi; a edição mais nova espera a própria aprovação (o cron não a envia).
+        if ligacao.estado == 'pendente':
+            ligacao.estado, ligacao.mensagem = 'ok', None
+    elif ligacao.estado == 'pendente' or ligacao.mensagem == MENSAGEM_SEM_ACESSO:
+        # O aprovado não foi, e o cron não envia linha com pedido aguardando.
+        ligacao.mensagem = MENSAGEM_APROVACAO_NAO_ENVIADA.format(motivo=_motivo_da_falha(ligacao))[:500]
+    db.session.commit()
+
+
 # ── publicar uma skill nova ──────────────────────────────────────────────────
 
-def _tentar_publicar_nova(repo, cfg: Config, item, link, autor: tuple[str, str], pasta: str) -> str:
+def _tentar_publicar_nova(repo, cfg: Config, item, link, autor: tuple[str, str], pasta: str,
+                          admin, versao_aprovada: int | None) -> str:
     """Uma tentativa de criar a pasta: ``SKILL.md`` (com ``Versão 0.1`` se o texto
     não tiver linha de versão), anexos de texto e o MINOR do ``plugin.json``.
 
     A ``pasta`` só é gravada na linha depois do push: com ela gravada e a pasta
-    ausente no GitHub, o trazer arquivaria o item.
+    ausente no GitHub, o trazer arquivaria o item. Edição salva durante a
+    publicação vira pedido aguardando, no mesmo ``commit`` que liga a pasta.
     """
     base = f'{cfg.pasta}/{pasta}'
     db.session.refresh(item)
@@ -919,6 +998,8 @@ def _tentar_publicar_nova(repo, cfg: Config, item, link, autor: tuple[str, str],
         raise EnvioRecusado(f'Já existe uma pasta "{pasta}" no GitHub: troque o comando da skill antes de publicar.')
     item_id, law_firm_id = item.id, item.law_firm_id
     versao_enviada, corpo_item, descricao_item = item.versao, item.corpo, item.descricao
+    if versao_aprovada is not None and versao_enviada != versao_aprovada:
+        raise EnvioRecusado(MENSAGEM_MUDOU_DEPOIS.format(versao=versao_enviada))
     anexos_item = svc.anexos(item)
     if svc.dados_pessoais(descricao_item or '', corpo_item or '',
                           *[str(a.get('conteudo') or '') for a in anexos_item]):
@@ -940,12 +1021,23 @@ def _tentar_publicar_nova(repo, cfg: Config, item, link, autor: tuple[str, str],
     link.arquivos_json = json.dumps(repo.arquivos(sha, base), sort_keys=True)
     link.commit_sha = sha
     link.frontmatter_bruto = fmt.separar_skill_md(skill_md)[0]
+    link.versao_publicada = versao_enviada
     # Publicada, a skill passa a ser do escritório (editar segue a regra da aprovação).
+    # O UPDATE trava a linha do item até o commit: um salvar no meio espera.
     PromptLibraryItem.query.filter_by(id=item_id).update({'owner_id': None}, synchronize_session=False)
-    return _concluir(link, item_id, versao_enviada)
+    atual = (db.session.query(PromptLibraryItem.versao).filter(PromptLibraryItem.id == item_id)
+             .with_for_update().scalar())
+    link.estado, link.mensagem, link.sincronizado_em = 'ok', None, _agora()
+    if atual == versao_enviada:
+        _decidir(link, admin, 'nenhum')
+    else:
+        # Edição salva durante a publicação: não foi revista, o cron não a envia.
+        _abrir_pedido(link, _ultimo_editor(law_firm_id, item_id))
+    db.session.commit()
+    return 'ok'
 
 
-def _publicar_nova(item, admin, cfg: Config) -> str:
+def _publicar_nova(item, admin, cfg: Config, versao_aprovada: int | None = None) -> str:
     """Cria a pasta da skill no GitHub (pedido aprovado ou publicação direta do admin).
 
     Não deu (GitHub fora, trava ocupada, CPF no texto): a linha fica sem pasta,
@@ -974,20 +1066,19 @@ def _publicar_nova(item, admin, cfg: Config) -> str:
     else:
         try:
             estado = _executar(item, ligacao, admin, cfg, esperar=False, timeout=15,
-                               tentar=lambda r, c, i, lg, a: _tentar_publicar_nova(r, c, i, lg, a, pasta))
+                               tentar=lambda r, c, i, lg, a: _tentar_publicar_nova(
+                                   r, c, i, lg, a, pasta, admin, versao_aprovada))
         except EnvioRecusado:
             if linha_nova:
                 db.session.delete(ligacao)
                 db.session.commit()
             raise
     if ligacao.pasta is not None:
-        _decidir(ligacao, admin, 'nenhum')
-        db.session.commit()
-        return estado
+        return estado  # o pedido foi decidido no mesmo commit que ligou a pasta
     # Não publicou: fica (ou volta) na fila dos admins, com o motivo.
     motivo = _motivo_da_falha(ligacao)
     if ligacao.pedido_estado != 'aguardando':
-        _abrir_pedido(ligacao, admin)
+        _abrir_pedido(ligacao, admin.id)
     return _gravar_estado(ligacao, 'erro', f'Publicação não concluída: {motivo}. Aprove de novo para tentar.')
 
 
@@ -1013,7 +1104,7 @@ def pedir_publicacao(item, user) -> str:
     if ligacao is None:
         ligacao = PromptLibraryGithub(law_firm_id=item.law_firm_id, item_id=item.id, estado='ok')
         db.session.add(ligacao)
-    _abrir_pedido(ligacao, user)
+    _abrir_pedido(ligacao, user.id)
     db.session.commit()
     return 'aguardando'
 
@@ -1027,22 +1118,31 @@ def _pedido_aguardando(item):
     return ligacao
 
 
-def aprovar(item, admin) -> str:
-    """Aprova o pedido: skill nova → cria a pasta; alteração → envia a versão pedida."""
+def aprovar(item, admin, versao: int | None = None) -> str:
+    """Aprova o pedido: skill nova → cria a pasta; alteração → envia a versão pedida.
+
+    ``versao`` é a que o admin viu na diferença (a tela sempre manda): se o item
+    mudou depois, nada é enviado (``ErroBiblioteca``). Sem ``versao``, vale a
+    atual. O pedido só é encerrado se o que foi ao GitHub alcança a versão atual
+    do item; edição mais nova continua aguardando.
+    """
     _exigir_admin(item, admin)
     cfg = _config_do_item(item)
     if not cfg.enviar:
         raise svc.ErroBiblioteca(MENSAGEM_SO_LEITURA)
     ligacao = _pedido_aguardando(item)
+    db.session.refresh(item)
+    if versao is not None and versao != item.versao:
+        raise svc.ErroBiblioteca(MENSAGEM_MUDOU_DEPOIS.format(versao=item.versao))
+    versao_aprovada, item_id, ligacao_id = item.versao, item.id, ligacao.id
     if ligacao.pasta is None:
-        return _publicar_nova(item, admin, cfg)
-    estado = enviar(item, admin, cfg)
-    ligacao = link(item)
-    # Pendente: o cron envia a versão aprovada. Conflito: o pedido já foi
-    # encerrado como "superado". Erro (CPF no texto): continua aguardando.
-    if ligacao is not None and ligacao.pedido_estado == 'aguardando' and estado in ('ok', 'pendente'):
-        _decidir(ligacao, admin, 'nenhum')
-        db.session.commit()
+        return _publicar_nova(item, admin, cfg, versao_aprovada)
+    estado = enviar(item, admin, cfg, versao_aprovada=versao_aprovada)
+    if estado == 'aguardando':  # mudou entre a conferência e o retrato do envio
+        raise svc.ErroBiblioteca(MENSAGEM_MUDOU_DEPOIS.format(versao=db.session.get(
+            PromptLibraryItem, item_id).versao))
+    if estado != 'conflito':  # no conflito o pedido já foi encerrado como "superado"
+        _resolver_pedido(item_id, ligacao_id, admin, versao_aprovada)
     return estado
 
 
@@ -1130,29 +1230,27 @@ def despublicar_ou_erro(item, user) -> None:
 
 # ── gancho do salvar ─────────────────────────────────────────────────────────
 
-def depois_de_salvar(item, user) -> str | None:
+def depois_de_salvar(item, user, versao: int | None = None) -> str | None:
     """Chamado por ``prompt_library_service.editar`` depois do ``commit``.
 
-    Item sincronizado: admin → envia (e o pedido aguardando, que foi junto, é
-    encerrado); outro usuário → "Alteração aguardando aprovação". Item não
-    sincronizado ou recurso desligado → ``None``. Nunca levanta: o item já está
-    salvo.
+    Item sincronizado: admin → envia a ``versao`` que salvou (e encerra o
+    pedido aguardando se nada mais novo ficou sem revisão); outro usuário → o
+    pedido já foi marcado no próprio salvar (``marcar_pedido``) e aqui só se
+    devolve ``'aguardando'``. Item não sincronizado ou recurso desligado →
+    ``None``. Nunca levanta: o item já está salvo.
     """
     cfg = configuracao()
     ligacao = _ligacao_para_envio(item, cfg)
     if ligacao is None:
         return None
-    tem_edicao = (item.versao or 0) > (ligacao.versao_publicada or 0)
     if not svc._eh_admin(user):
-        if not tem_edicao:
-            return None
-        _abrir_pedido(ligacao, user)
-        db.session.commit()
-        return 'aguardando'
-    if not tem_edicao and ligacao.estado == 'ok':
+        return 'aguardando' if ligacao.pedido_estado == 'aguardando' else None
+    versao_aprovada = versao if versao is not None else item.versao
+    if (versao_aprovada or 0) <= (ligacao.versao_publicada or 0) and ligacao.estado == 'ok':
         return 'ok'  # nada novo a publicar
+    item_id, ligacao_id = item.id, ligacao.id
     try:
-        estado = enviar(item, user, cfg)
+        estado = enviar(item, user, cfg, versao_aprovada=versao_aprovada)
     except Exception as e:  # o salvar já foi gravado: nunca vira erro da tela
         logger.exception('skills github: envio de %s falhou depois de salvar', ligacao.pasta)
         db.session.rollback()
@@ -1160,9 +1258,6 @@ def depois_de_salvar(item, user) -> str | None:
         if ligacao is None or ligacao.pasta is None:
             return None
         return _pendente(ligacao, f'erro inesperado: {type(e).__name__}')
-    if estado == 'ok':
-        ligacao = link(item)
-        if ligacao is not None and ligacao.pedido_estado == 'aguardando':
-            _decidir(ligacao, user, 'nenhum')
-            db.session.commit()
+    if estado not in ('aguardando', 'conflito', 'desligado'):
+        _resolver_pedido(item_id, ligacao_id, user, versao_aprovada)
     return estado
