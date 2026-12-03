@@ -1261,3 +1261,94 @@ def depois_de_salvar(item, user, versao: int | None = None) -> str | None:
     if estado not in ('aguardando', 'conflito', 'desligado'):
         _resolver_pedido(item_id, ligacao_id, user, versao_aprovada)
     return estado
+
+
+# ── arquivos só leitura (scripts e modelos) ──────────────────────────────────
+# Não vão para o banco: saem da cópia do repositório, no commit sincronizado.
+
+MENSAGEM_SEM_COPIA = 'A cópia do repositório não está disponível neste momento.'
+
+
+def _contexto_da_skill(item):
+    """``(cfg, ligacao)`` de uma skill sincronizada; senão ``ErroBiblioteca``."""
+    ligacao = link(item)
+    if ligacao is None or ligacao.pasta is None or not ligacao.commit_sha:
+        raise svc.ErroBiblioteca('Esta skill não está sincronizada com o GitHub.')
+    return _config_do_item(item), ligacao
+
+
+def _ler_do_commit(cfg: Config, commit: str, caminho: str) -> bytes:
+    try:
+        return _repositorio(cfg).ler(commit, caminho)
+    except (ErroGit, OSError) as e:
+        logger.warning('skills github: leitura de %s em %s falhou: %s', caminho, commit, e)
+        raise svc.ErroBiblioteca(MENSAGEM_SEM_COPIA) from e
+
+
+def arquivos_da_skill(item) -> list[dict]:
+    """Todos os arquivos da skill no commit sincronizado, por caminho (cópia local, sem rede)."""
+    cfg, ligacao = _contexto_da_skill(item)
+    base = f'{cfg.pasta}/{ligacao.pasta}'
+    lista = []
+    for caminho in sorted(_mapa(ligacao.arquivos_json)):
+        conteudo = _ler_do_commit(cfg, ligacao.commit_sha, f'{base}/{caminho}')
+        lista.append({'caminho': caminho, 'editavel': fmt.eh_editavel(caminho, conteudo),
+                      'tamanho': len(conteudo)})
+    return lista
+
+
+def ler_arquivo(item, caminho: str) -> bytes:
+    """Conteúdo de um arquivo da skill no commit sincronizado.
+
+    Só vale caminho que é chave de ``arquivos_json``: nada é montado a partir do
+    que a pessoa digitou.
+    """
+    cfg, ligacao = _contexto_da_skill(item)
+    if caminho not in _mapa(ligacao.arquivos_json):
+        raise svc.ErroBiblioteca('Arquivo não encontrado nesta skill.')
+    return _ler_do_commit(cfg, ligacao.commit_sha, f'{cfg.pasta}/{ligacao.pasta}/{caminho}')
+
+
+def zip_da_skill(item) -> tuple[str, bytes]:
+    """A pasta inteira da skill no commit sincronizado (scripts e modelos inclusos)."""
+    cfg, ligacao = _contexto_da_skill(item)
+    try:
+        conteudo = _repositorio(cfg).zip_da_pasta(ligacao.commit_sha, f'{cfg.pasta}/{ligacao.pasta}', ligacao.pasta)
+    except (ErroGit, OSError) as e:
+        logger.warning('skills github: zip de %s falhou: %s', ligacao.pasta, e)
+        raise svc.ErroBiblioteca(MENSAGEM_SEM_COPIA) from e
+    return f'{ligacao.pasta}.zip', conteudo
+
+
+def _commit_da_versao(item, versao: int) -> str | None:
+    """Commit da versão; sem ele, o da mais recente anterior que tenha."""
+    v = (PromptLibraryVersion.query
+         .filter(PromptLibraryVersion.item_id == item.id, PromptLibraryVersion.versao <= versao,
+                 PromptLibraryVersion.github_commit_sha.isnot(None))
+         .order_by(PromptLibraryVersion.versao.desc()).first())
+    return v.github_commit_sha if v else None
+
+
+def script_diferente(item, versao: int) -> bool:
+    """O texto da versão é de um commit cujos arquivos não editáveis diferem dos atuais."""
+    try:
+        cfg, ligacao = _contexto_da_skill(item)
+    except svc.ErroBiblioteca:
+        return False
+    commit = _commit_da_versao(item, versao)
+    if not commit or commit == ligacao.commit_sha:
+        return False
+    base = f'{cfg.pasta}/{ligacao.pasta}'
+    try:
+        repo = _repositorio(cfg)
+        antes = repo.arquivos(commit, base)
+        atuais = repo.arquivos(ligacao.commit_sha, base)
+        for caminho in set(antes) | set(atuais):
+            if antes.get(caminho) == atuais.get(caminho):
+                continue
+            conteudo = repo.ler(ligacao.commit_sha if caminho in atuais else commit, f'{base}/{caminho}')
+            if not fmt.eh_editavel(caminho, conteudo):
+                return True
+    except (ErroGit, OSError):
+        return False
+    return False

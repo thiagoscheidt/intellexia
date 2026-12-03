@@ -15,6 +15,7 @@ from flask import (
 
 from app.models import User, db
 from app.services import prompt_library_service as svc
+from app.services import skills_github_service as sgs
 
 prompt_library_bp = Blueprint('prompt_library', __name__, url_prefix='/prompts')
 
@@ -229,10 +230,51 @@ def recomendar(item_id: int):
 @prompt_library_bp.route('/<int:item_id>/skill.zip')
 def baixar_skill(item_id: int):
     item = _item_ou_404(item_id, _usuario())
-    nome, conteudo = svc.exportar_skill(item)
+    if sgs.sincronizado(item):
+        try:
+            nome, conteudo = sgs.zip_da_skill(item)
+        except svc.ErroBiblioteca as e:
+            abort(404, description=str(e))
+    else:
+        nome, conteudo = svc.exportar_skill(item)
     resp = make_response(conteudo)
     resp.headers['Content-Type'] = 'application/zip'
     resp.headers['Content-Disposition'] = f'attachment; filename="{nome}"'
+    return resp
+
+
+_BINARIOS = ('.exe', '.dll', '.so', '.bin')
+
+
+def _eh_texto(caminho: str, conteudo: bytes) -> bool:
+    if caminho.lower().endswith(_BINARIOS) or b'\x00' in conteudo:
+        return False
+    try:
+        conteudo.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+@prompt_library_bp.route('/<int:item_id>/arquivo')
+def arquivo_da_skill(item_id: int):
+    """Script ou modelo de uma skill sincronizada, só leitura, no commit sincronizado."""
+    item = _item_ou_404(item_id, _usuario())
+    if not sgs.sincronizado(item):
+        abort(404)
+    caminho = request.args.get('caminho', '')
+    try:
+        conteudo = sgs.ler_arquivo(item, caminho)
+    except svc.ErroBiblioteca as e:
+        abort(404, description=str(e))
+    nome = caminho.rsplit('/', 1)[-1]
+    resp = make_response(conteudo)
+    if _eh_texto(caminho, conteudo):
+        resp.headers['Content-Type'] = 'text/plain; charset=utf-8'
+        resp.headers['X-Content-Type-Options'] = 'nosniff'
+    else:
+        resp.headers['Content-Type'] = 'application/octet-stream'
+        resp.headers['Content-Disposition'] = f'attachment; filename="{nome.replace(chr(34), "")}"'
     return resp
 
 
@@ -306,8 +348,12 @@ def restaurar(item_id: int, versao: int):
     user = _usuario()
     item = _item_ou_404(item_id, user)
     try:
+        diferente = sgs.script_diferente(item, versao)
         svc.restaurar(item, user, versao)
         flash(f'Versão {versao} restaurada (virou a versão {item.versao}).', 'success')
+        if diferente:
+            flash('O texto restaurado é de quando o script era outro; o script continua o atual '
+                  '(código só muda pelo GitHub).', 'warning')
     except (PermissionError, svc.ErroBiblioteca) as e:
         flash(str(e), 'danger')
     return _voltar()

@@ -1289,6 +1289,85 @@ def test_aprovacao(tmp, firm, us):
         _restaurar_ambiente(anterior)
 
 
+# ── seção 7: arquivos só leitura e baixar a pasta inteira ────────────────────
+
+def test_arquivos(tmp, firm, us):
+    print('\n== Scripts e modelos só leitura ==')
+    from app.models import db, PromptLibraryGithub, PromptLibraryItem, PromptLibraryVersion
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+
+    (tmp / 'r7').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r7')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r7' / 'local')
+    try:
+        sgs.trazer()
+        db.session.expire_all()
+        lg = PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, pasta='organizacao-da-inicial').first()
+        item = db.session.get(PromptLibraryItem, lg.item_id)
+        lista = sgs.arquivos_da_skill(item)
+        por_caminho = {a['caminho']: a for a in lista}
+        check('lista ordenada por caminho', [a['caminho'] for a in lista] == sorted(por_caminho))
+        check('script não é editável', por_caminho['scripts/grifo.py']['editavel'] is False
+              and por_caminho['scripts/grifo.py']['tamanho'] == len(fx.GRIFO))
+        check('SKILL.md é editável', por_caminho['SKILL.md']['editavel'] is True)
+
+        novo = b'print("novo grifo")\n'
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/organizacao-da-inicial/scripts/grifo.py': novo}, 'muda o script')
+        check('sem trazer, devolve o conteúdo do commit sincronizado',
+              sgs.ler_arquivo(item, 'scripts/grifo.py') == fx.GRIFO)
+        sgs.trazer()
+        db.session.expire_all()
+        item = db.session.get(PromptLibraryItem, lg.item_id)
+        check('depois de trazer, devolve o novo', sgs.ler_arquivo(item, 'scripts/grifo.py') == novo)
+        check('caminho fora da lista é recusado', _levanta(svc.ErroBiblioteca, sgs.ler_arquivo, item, '../README.md')
+              and _levanta(svc.ErroBiblioteca, sgs.ler_arquivo, item, 'nao_existe'))
+
+        nome, conteudo = sgs.zip_da_skill(item)
+        nomes = zipfile.ZipFile(io.BytesIO(conteudo)).namelist()
+        check('zip com a pasta inteira', nome == 'organizacao-da-inicial.zip'
+              and 'organizacao-da-inicial/scripts/grifo.py' in nomes
+              and 'organizacao-da-inicial/SKILL.md' in nomes, str(nomes))
+
+        # script_diferente: versão com commit antigo × atual.
+        versoes = (PromptLibraryVersion.query.filter_by(item_id=item.id)
+                   .order_by(PromptLibraryVersion.versao).all())
+        check('versão guarda o commit', all(v.github_commit_sha for v in versoes), str([v.versao for v in versoes]))
+        check('script mudou: versão anterior é diferente', len(versoes) >= 2
+              and sgs.script_diferente(item, versoes[0].versao) is True)
+        check('versão atual não é diferente', sgs.script_diferente(item, versoes[-1].versao) is False)
+        check('versão inexistente: falso', sgs.script_diferente(item, 0) is False)
+
+        # Rotas.
+        from main import app
+        c = app.test_client()
+        with c.session_transaction() as sess:
+            sess.clear()
+            sess['user_id'] = us['lawyer'].id
+            sess['law_firm_id'] = firm.id
+            sess['user_role'] = us['lawyer'].role
+        r = c.get(f'/prompts/{item.id}/arquivo?caminho=scripts/grifo.py')
+        check('rota do arquivo: 200 e corpo igual', r.status_code == 200 and r.data == novo, str(r.status_code))
+        check('texto inline, text/plain e nosniff', r.headers['Content-Type'].startswith('text/plain; charset=utf-8')
+              and r.headers.get('X-Content-Type-Options') == 'nosniff'
+              and 'attachment' not in r.headers.get('Content-Disposition', ''))
+        check('caminho inexistente: 404', c.get(f'/prompts/{item.id}/arquivo?caminho=nao_existe').status_code == 404)
+        check('caminho com ..: 404', c.get(f'/prompts/{item.id}/arquivo?caminho=../README.md').status_code == 404)
+        r = c.get(f'/prompts/{item.id}/skill.zip')
+        check('skill.zip tem o script', r.status_code == 200 and 'organizacao-da-inicial/scripts/grifo.py'
+              in zipfile.ZipFile(io.BytesIO(r.data)).namelist(), str(r.status_code))
+        r = c.post(f'/prompts/{item.id}/versoes/{versoes[0].versao}/restaurar')
+        with c.session_transaction() as sess:
+            avisos = [m for cat, m in sess.get('_flashes', []) if cat == 'warning']
+        check('restaurar versão de outro script avisa', any('o script continua o atual' in m for m in avisos), str(avisos))
+        # Clone ausente: 404, nunca 500.
+        shutil.rmtree(tmp / 'r7' / 'local')
+        check('sem a cópia local: 404', c.get(f'/prompts/{item.id}/arquivo?caminho=scripts/grifo.py').status_code == 404)
+        check('sem a cópia local, skill.zip: 404', c.get(f'/prompts/{item.id}/skill.zip').status_code == 404)
+    finally:
+        _restaurar_ambiente(anterior)
+
+
 def main():
     test_formato()
     tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
@@ -1304,6 +1383,8 @@ def main():
                 test_enviar(tmp, firm, us)
                 firm, us = _setup_db()
                 test_aprovacao(tmp, firm, us)
+                firm, us = _setup_db()
+                test_arquivos(tmp, firm, us)
             finally:
                 _cleanup_db()
     finally:
