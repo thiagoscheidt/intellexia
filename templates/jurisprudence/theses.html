@@ -49,6 +49,10 @@
     </div>
     <input type="hidden" name="filtro" value="{{ filtro }}">
     <input type="search" name="q" value="{{ q }}" class="form-control form-control-sm ms-auto" style="max-width: 260px" placeholder="Filtrar teses…">
+    <a class="btn btn-sm btn-outline-success text-nowrap {{ 'disabled' if not dados.linhas }}"
+       href="{{ url_for('jurisprudence.teses_exportar', filtro=filtro, q=q or None) }}"
+       title="As teses deste filtro com a sugestão da IA, para a curadoria">
+      <i class="bi bi-file-earmark-excel me-1"></i>Exportar planilha</a>
   </form>
 </div></div>
 

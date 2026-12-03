@@ -1025,6 +1025,29 @@ def test_rotas():
                 '/process-panel/jurisprudencia/importar'):
         resp = get(url)
         check(f'GET {url} → 200', resp.status_code == 200, resp.status_code)
+    import io
+    import openpyxl
+    from app.models import JurisprudenceThesis as T
+    from app.services import jurisprudence_thesis_service as ts
+    pendente = next(l['tese'] for l in ts.listar(1, 'pendentes')['linhas'])
+    pendente.suggestion_json = {'catalog_ids': [1], 'merge_into_id': None, 'sem_equivalente': False,
+                                'motivo': 'trajeto casa com o catálogo'}
+    db.session.commit()
+    resp = get('/process-panel/jurisprudencia/teses/exportar?filtro=pendentes')
+    check('exportar teses devolve .xlsx', resp.status_code == 200 and resp.mimetype.endswith('spreadsheetml.sheet'),
+          (resp.status_code, resp.mimetype))
+    ws = openpyxl.load_workbook(io.BytesIO(resp.data)).active
+    linhas = list(ws.iter_rows(values_only=True))
+    check('planilha tem as pendentes da tela, uma por linha',
+          len(linhas) - 1 == ts.listar(1, 'pendentes')['totais']['pendentes'], len(linhas))
+    linha = next((l for l in linhas[1:] if l[0] == pendente.id), None)
+    check('linha traz a grafia e a sugestão da IA',
+          linha is not None and linha[1] == pendente.name and linha[6] and linha[9] == 'trajeto casa com o catálogo',
+          linha)
+    check('colunas da curadoria vêm vazias', linha is not None and linha[10] is None and linha[11] is None, linha)
+    db.session.get(T, pendente.id).suggestion_json = None
+    db.session.commit()
+
     d = D.query.filter_by(law_firm_id=1, tipo_documento='acordao').first()
     resp = get(f'/process-panel/jurisprudencia/decisao/{d.id}')
     check('página da decisão abre', resp.status_code == 200 and 'Citação pronta' in resp.get_data(as_text=True))

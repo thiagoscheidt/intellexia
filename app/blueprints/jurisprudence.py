@@ -484,6 +484,20 @@ def teses():
                            q=request.args.get('q') or '', is_admin=session.get('user_role') == 'admin')
 
 
+@jurisprudence_bp.route('/teses/exportar')
+@require_law_firm
+def teses_exportar():
+    import io
+
+    from app.utils.timezone import now_sp
+
+    filtro = request.args.get('filtro') if request.args.get('filtro') in teses_svc.FILTROS else 'pendentes'
+    conteudo = teses_svc.planilha(get_current_law_firm_id(), filtro, request.args.get('q') or '')
+    nome = f'teses_{filtro}_{now_sp():%Y-%m-%d}.xlsx'
+    return send_file(io.BytesIO(conteudo), as_attachment=True, download_name=nome,
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
 def _voltar_para_teses():
     # Só caminho interno: `voltar` vem do formulário e não pode virar
     # redirecionamento para outro domínio.

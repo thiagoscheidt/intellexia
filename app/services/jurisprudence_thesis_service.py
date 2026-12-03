@@ -115,6 +115,60 @@ def listar(law_firm_id: int, filtro: str = 'pendentes', busca: str = '') -> dict
     }
 
 
+_SITUACAO = {'pendente': 'Pendente', 'ligada': 'Ligada', 'sem_equivalente': 'Sem equivalente'}
+
+
+def _nome_no_catalogo(c: JudicialLegalThesis) -> str:
+    return f'{c.code} · {c.name}' if c.code else c.name
+
+
+def planilha(law_firm_id: int, filtro: str = 'pendentes', busca: str = '') -> bytes:
+    """As teses do filtro da tela em .xlsx, com a sugestão da IA e colunas para a curadoria.
+
+    Mesma lista e mesma contagem da tela (``listar``): o escritório trabalha em
+    cima do número que vê em "Correspondência de teses". O id volta na planilha
+    para a curadoria aprovada ser aplicada tese a tese, sem casar por texto.
+    """
+    import io
+
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    dados = listar(law_firm_id, filtro, busca)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Teses'
+    cabecalho = ['Id', 'Grafia', 'Outras grafias já mescladas', 'Decisões', 'Situação', 'Ligada a (catálogo)',
+                 'Sugestão da IA: tese do catálogo', 'Sugestão da IA: mesclar com', 'Sugestão da IA: sem equivalente',
+                 'Motivo da sugestão', 'Tese aprovada (código do catálogo)', 'Observação']
+    ws.append(cabecalho)
+    for linha in dados['linhas']:
+        t, sug = linha['tese'], linha['sugestao'] or {}
+        ws.append([
+            t.id, t.name, '; '.join(v.name for v in linha['variantes']), linha['decisoes'],
+            _SITUACAO.get(t.status, t.status),
+            '; '.join(_nome_no_catalogo(c) for c in t.catalog_theses) if t.status == t.STATUS_LIGADA else '',
+            '; '.join(_nome_no_catalogo(c) for c in sug.get('catalogo') or []),
+            (sug.get('mesclar_em') or (None, ''))[1] or '',
+            'Sim' if sug.get('sem_equivalente') else ('Não' if sug else ''),
+            sug.get('motivo') or '', '', '',
+        ])
+    destaque = PatternFill('solid', fgColor='FFF2CC')
+    for celula in ws[1]:
+        celula.font = Font(bold=True)
+        celula.alignment = Alignment(wrap_text=True, vertical='top')
+    for celula in ws[1][10:12]:
+        celula.fill = destaque
+    for coluna, largura in zip('ABCDEFGHIJKL', (8, 45, 35, 10, 16, 40, 40, 35, 14, 60, 22, 30)):
+        ws.column_dimensions[coluna].width = largura
+    ws.freeze_panes = 'C2'
+    ws.auto_filter.ref = ws.dimensions
+
+    saida = io.BytesIO()
+    wb.save(saida)
+    return saida.getvalue()
+
+
 def _tese(law_firm_id: int, thesis_id: int) -> JurisprudenceThesis:
     tese = JurisprudenceThesis.query.filter_by(id=thesis_id, law_firm_id=law_firm_id).first()
     if tese is None:
