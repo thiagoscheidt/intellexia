@@ -657,6 +657,42 @@ def test_r4_58_ou_mais_com_numero_errado_continua_erro():
           ((a or {}).get('contagem_dias') or {}).get('conferencia') is True)
 
 
+def test_r4_conta_escrita_como_o_manual():
+    print('\n48. RPI-36 (27/11) — a conta no formato do manual, sem as palavras DCB e DIB')
+    for dib, dias in (('30/04/2023', 59), ('29/04/2023', 58)):
+        a, descartes = _par(f'NB 6123456789 e NB 6234567890: {dib} − 01/03/2023 − 1 = {dias} dias; '
+                            f'a partir de 58 dias a equipe confere.')
+        contagem = (a or {}).get('contagem_dias') or {}
+        check(f'{dias} dias: conferência com a conta', a is not None and not descartes
+              and contagem.get('conferencia') is True and contagem.get('dias') == dias, str(contagem))
+
+    doc = 'Maria: benefícios de 01/03/2023 e 02/05/2023, intervalo de 40 dias.'
+    a, descartes = _par('A petição informa 40 dias, mas 02/05/2023 − 01/03/2023 − 1 = 61 dias.', doc)
+    contagem = (a or {}).get('contagem_dias') or {}
+    check('par com o número errado: erro com a conta', a is not None and not descartes
+          and contagem.get('dias') == 61 and not contagem.get('conferencia')
+          and a['severity'] == 'CRÍTICO', str(contagem))
+
+    a, _ = _par('Hífen comum: 30/04/2023 - 01/03/2023 - 1 = 59 dias.')
+    check('hífen comum também vale', ((a or {}).get('contagem_dias') or {}).get('dias') == 59)
+
+    a, _ = _par('Dois pares: 30/04/2023 − 01/03/2023 − 1 = 59 dias e 10/03/2022 − 31/01/2022 − 1 = 37 dias.')
+    check('duas contas de pares diferentes: intacto', a and not a.get('contagem_dias'))
+
+
+def test_r4_limite_citado_nao_e_o_numero_do_achado():
+    print('\n49. RPI-36 (27/11) — "a partir de 58 dias" não vira "60 dias"')
+    texto = ('Restabelecimento: entre a DCB de 01/03/2023 e a DIB de 01/05/2023 há 60 dias; '
+             'a partir de 58 dias a equipe confere o par.')
+    a, _ = _par(texto)
+    check('texto intacto', a and a['description'] == texto, a and a['description'])
+    check('sem correção de número', a and not a.get('sanitizer_fix'), str((a or {}).get('sanitizer_fix')))
+
+    a, _ = _par('Restabelecimento: DCB 31/01/2022 e DIB 10/03/2022 — são 40 dias, dentro do prazo de até 60 dias.')
+    check('número errado do modelo é corrigido', a and '37 dias' in a['description'], a and a['description'])
+    check('o limite fica como estava', a and 'até 60 dias' in a['description'], a and a['description'])
+
+
 # ── R7 — FB-02: petição x anexo/planilha divergindo só na formatação ─────
 
 def _regras(achados, documento=PETICAO):
@@ -751,6 +787,8 @@ def main() -> int:
     test_r4_58_a_60_dias_conferencia()
     test_r4_so_o_par_dcb_dib()
     test_r4_58_ou_mais_com_numero_errado_continua_erro()
+    test_r4_conta_escrita_como_o_manual()
+    test_r4_limite_citado_nao_e_o_numero_do_achado()
 
     test_r7_razao_social_so_pontuacao_contra_anexo()
     test_r7_nit_formatado_contra_digitos()

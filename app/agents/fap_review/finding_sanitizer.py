@@ -331,6 +331,39 @@ _JANELA_ROTULO_ANTES = 80
 # Sem rótulo nas datas, só o assunto do achado diz que elas são o par da tese.
 _ASSUNTO_DO_INTERVALO = ('restabelec', 'prorroga', 'intervalo')
 
+# RPI-36 (27/11): a conta escrita como o manual manda — "30/04/2023 − 01/03/2023
+# − 1 = 59 dias" (DIB − DCB − 1). O formato só existe para esse par, então vale
+# sem as palavras DCB e DIB, que o Revisor não escreve quando segue o manual.
+_CONTA_ESCRITA = re.compile(
+    r'(\d{2}/\d{2}/\d{4})\s*[−–-]\s*(\d{2}/\d{2}/\d{4})\s*[−–-]\s*1\s*=\s*\d{1,4}\s*dias?\b',
+    re.IGNORECASE)
+
+# O limite citado no achado ("a partir de 58 dias", "até 60 dias", "58 dias ou
+# mais") não é o intervalo alegado: nem conta como número do achado, nem é
+# reescrito quando o modelo errou a conta (RPI-36: "a partir de 58 dias" virava
+# "a partir de 60 dias" num par de 60).
+_LIMIAR_DE_DIAS = re.compile(
+    r'\b(?:a\s+partir\s+de|acima\s+de|abaixo\s+de|até|ate|mais\s+de|menos\s+de|'
+    r'superior(?:es)?\s+a|inferior(?:es)?\s+a|limite\s+de|prazo\s+de|m[áa]ximo\s+de|'
+    r'm[íi]nimo\s+de)\s+\d{1,4}\s*dias?\b'
+    r'|\b\d{1,4}\s*dias?\s+ou\s+mais\b'
+    r'|\bde\s+\d{1,4}\s*dias?\s+para\s+cima\b',
+    re.IGNORECASE)
+
+
+def _par_da_conta_escrita(texto: str) -> tuple[date, date] | None:
+    """O par de uma conta "DIB − DCB − 1 = N dias" escrita no achado.
+
+    Mais de um par em contas diferentes não diz qual é o da tese: ``None``.
+    """
+    pares = set()
+    for casamento in _CONTA_ESCRITA.finditer(texto):
+        a, b = _para_data(casamento.group(1)), _para_data(casamento.group(2))
+        if a is None or b is None or a == b:
+            continue
+        pares.add((min(a, b), max(a, b)))
+    return next(iter(pares)) if len(pares) == 1 else None
+
 
 def _rotulo_da_data(texto: str, inicio: int, fim: int, livre_desde: int) -> tuple[str | None, int]:
     """``('dcb'|'dib'|None, posição)`` — o rótulo da data e até onde ele vai.
@@ -355,6 +388,10 @@ def _par_dcb_dib(texto: str) -> tuple[date, date] | None:
     dois tópicos" tem duas DCBs do mesmo benefício, e contá-las como intervalo
     rebaixava um erro crítico para conferência com "745 dias".
     """
+    conta = _par_da_conta_escrita(texto)
+    if conta:
+        return conta
+
     datas = []
     livre_desde = 0
     for casamento in _DATA_BR.finditer(texto):
@@ -394,9 +431,11 @@ def _numero_do_achado(achado: dict, documento: str, texto: str, real: int,
         ``'indefinido'``. Quando o modelo errou a conta, o achado volta com o
         número corrigido.
     """
-    # O limite legal citado no próprio texto não é o intervalo alegado.
-    citados = {int(n) for n in _QUANTIDADE_DE_DIAS.findall(texto)}
-    citados.discard(LIMITE_RESTABELECIMENTO)
+    # O limite citado no próprio texto não é o intervalo alegado — nem o 60 solto
+    # ("o limite legal é 60 dias"), salvo quando 60 é a própria conta.
+    citados = {int(n) for n in _QUANTIDADE_DE_DIAS.findall(_LIMIAR_DE_DIAS.sub(' ', texto))}
+    if real != LIMITE_RESTABELECIMENTO:
+        citados.discard(LIMITE_RESTABELECIMENTO)
 
     def _so_na_peticao(numero: int, outro: int) -> bool:
         return bool(documento) and _dias_no_documento(documento, numero) \
@@ -451,7 +490,7 @@ def _aplicar_r4(achado: dict, documento: str) -> tuple[dict | None, str | None]:
         segue a regra e o achado aponta erro que não existe.
     """
     texto = ' '.join(normalizar_campo(achado.get(campo)) for campo in _CAMPOS_COM_TEXTO)
-    if not any(termo in texto for termo in _TESE_DOS_60_DIAS):
+    if not any(termo in texto for termo in _TESE_DOS_60_DIAS) and not _CONTA_ESCRITA.search(texto):
         return achado, None
 
     par = _par_dcb_dib(texto)
@@ -495,7 +534,14 @@ def _aplicar_correcao_de_dias(achado: dict, correcao: dict) -> dict:
     for campo in _CAMPOS_COM_TEXTO:
         valor = ajustado.get(campo)
         if isinstance(valor, str):
-            ajustado[campo] = padrao.sub(lambda m: f'{correcao["para"]}{m.group(1)}', valor)
+            limiares = [m.span() for m in _LIMIAR_DE_DIAS.finditer(valor)]
+
+            def _trocar(m, limiares=limiares):
+                if any(ini <= m.start() < fim for ini, fim in limiares):
+                    return m.group(0)
+                return f'{correcao["para"]}{m.group(1)}'
+
+            ajustado[campo] = padrao.sub(_trocar, valor)
     ajustado['sanitizer_fix'] = correcao
     return ajustado
 
