@@ -126,3 +126,28 @@ Também funciona ao contrário. Quando um pedido der certo numa conversa, diga a
 **Baixar.** No menu ⋯ de qualquer item, **Baixar como skill do Claude** gera o `.zip` no formato do Claude, pronto para subir em **Configurações → Capacidades → Skills**.
 
 > [!ALERTA] Só arquivos de texto entram na biblioteca (instruções, modelos, checklists). Scripts ficam de fora, e a tela avisa quais foram ignorados: uma skill compartilhada rodaria o script na máquina dos colegas.
+
+---
+
+## Skills no Claude do escritório
+
+As skills do escritório ficam sincronizadas com o repositório do escritório no GitHub, que é o que entrega a skill ao :claude: Claude de todo mundo da organização, sem instalar nada. A sincronização vai **nos dois sentidos**:
+
+- **Do GitHub para a biblioteca** (a cada poucos minutos): o que for editado lá aparece aqui como versão nova, com os arquivos de apoio. Scripts e modelos (`.py`, `.docx`) vêm junto, mas **só para ver ou baixar**: o código só se muda pelo GitHub, porque o texto da skill chama funções do script e um texto novo com script velho quebraria a skill.
+- **Da biblioteca para o GitHub**: salvar uma skill sincronizada publica a nova versão no Claude do escritório em minutos, só depois da aprovação de um administrador. Só o texto e os anexos de texto vão; nada mais da pasta é tocado.
+
+**Como reconhecer.** A skill sincronizada leva o selo **No Claude do escritório · GitHub**, com o estado da última sincronização e um link para a pasta no GitHub. O comando dela não pode ser trocado, e ela não vira comando do conector, porque o Claude já a recebe pela organização. Os arquivos que só o GitHub altera aparecem na lista com o selo **alterado só pelo GitHub**.
+
+**Publicar uma skill nova.** Em uma skill do escritório que ainda não está no Claude, use :btn-outline-primary[Pedir publicação no Claude do escritório] (administradores veem :btn-outline-primary[Publicar no Claude do escritório], que publica direto). O pedido fica **Aguardando aprovação**.
+
+**Aprovação.** Toda skill que chega ao Claude de todos passa por um administrador. A edição de um usuário comum numa skill publicada vira versão nova na biblioteca, mas **não é enviada**: fica "Alteração aguardando aprovação" e o Claude continua com a versão aprovada. O administrador vê o chip **Skills** no topo com o número de pedidos, abre :btn-warning[Revisar o pedido], confere a diferença e escolhe :btn-success[Aprovar e publicar] ou :btn-outline-danger[Recusar] com o motivo, que a pessoa vê. A versão recusada fica no histórico.
+
+**Edição dos dois lados ao mesmo tempo.** Se a mesma skill mudar no GitHub e na biblioteca entre duas sincronizações, vale a do GitHub (é a que já está no Claude de todos). A sua edição não se perde: fica na versão anterior do histórico, e o item avisa em qual. **Restaurar** essa versão publica de novo. Pedido pendente numa skill que mudou no GitHub é encerrado como "superado".
+
+**Sincronizar agora.** Administradores têm o botão :btn-outline-primary[Sincronizar agora], que traz do GitHub na hora. O envio de pendências fica por conta da rotina automática.
+
+**Retirar do Claude.** :btn-outline-danger[Despublicar], tornar a skill pessoal ou arquivá-la **apaga a pasta no GitHub** e a skill some do Claude de todos. A tela pede confirmação e lista os arquivos "só no GitHub" que vão junto.
+
+> [!ALERTA] CPF ou CNPJ válido no texto ou nos anexos **bloqueia o envio** ao GitHub (a skill continua salva aqui). Tire o dado do cliente e salve de novo.
+
+> [!INFO] Em homologação e desenvolvimento a biblioteca só **traz** as skills; salvar aqui não publica no Claude do escritório. Quem publica é só a produção.

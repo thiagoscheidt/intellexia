@@ -365,6 +365,34 @@ fonte única da tela e do MCP.
   `database/add_prompt_library_ferramentas_ignoradas_column.py`). É só exibição
   e o "usa dados do IntellexIA": o Claude enxerga todas as ferramentas do
   conector de qualquer jeito, quem proíbe é o texto do item.
+- **Skills do escritório sincronizadas com o GitHub** (`skills_github_service` +
+  `skills_git_client`; design em `docs/superpowers/specs/2026-11-27-skills-github-sincronizacao-design.md`):
+  a pasta `plugins/intellexia/skills` do repositório privado `advrodriguez/skills-intellexia`
+  (plugin do Claude da organização) ↔ itens `skill` do escritório
+  `SKILLS_GIT_LAW_FIRM_ID`. **`git` por SSH** (apelido `github-skills` no
+  `~/.ssh/config`, chave `~/.ssh/github_skills_intellexia`, conta `intellexiaSC`),
+  cópia em `instance/skills_github/<escritório>/`; todo acesso ao `git` no client,
+  com tempo-limite e `push` **sem force**. **Só produção envia**
+  (`SKILLS_GIT_ENVIAR=true`): produção e homologação dividem servidor, usuário e
+  chave, então quem separa é a configuração — hml/dev só trazem, senão salvar
+  uma skill lá publicaria no Claude de todos. **Do GitHub vem tudo; da Biblioteca
+  só texto** (`SKILL.md` + anexos de texto): o texto chama funções do script, e
+  texto novo com script velho é skill quebrada. Script e `.docx` são servidos da
+  cópia no `commit_sha` da skill (`git show`), nunca do disco; tabela
+  `prompt_library_github` (`database/add_prompt_library_github_table.py`).
+  Ida e volta sem edição = zero commits (frontmatter e corpo voltam byte a byte);
+  `plugin.json` sobe a versão a cada envio; conflito (mudou nos dois lados) vale
+  o GitHub e a edição fica no histórico. **Aprovação**: skill que chega ao Claude
+  de todos passa por admin (pedido → `pedido_estado`; chip "Skills" na header);
+  CPF/CNPJ válido bloqueia o envio; item sincronizado sai do `prompts/list` do
+  conector (senão a skill apareceria duas vezes). Uma rodada = `trava` (`flock`,
+  reentrante na thread) + `trazer` + `enviar_pendentes`
+  (`skills_github_service.rodada_completa`); a tela ("Sincronizar agora") só traz.
+  Cron em produção, a cada 5 minutos (o crontab é mantido à parte):
+  `*/5 * * * * cd /sites/intellexia && flock -n /tmp/intellexia_skills_github.lock uv run python scripts/sincronizar_skills_github.py >> /var/log/intellexia/sincronizar_skills_github.log 2>&1`
+  (`--so-trazer` não reenvia; saída 0 ok ou trava ocupada, 1 sem configuração,
+  3 rodada com erros). Testes: `tests/test_skills_github.py` (remoto git local,
+  sem rede).
 - Teste: `tests/test_prompt_library.py`.
 
 ### Integração Comunica PJe (DJEN)
@@ -1311,6 +1339,8 @@ FapReview.revision [POST]
 | `api_token_service`                    | Tokens pessoais da API: criar (texto só na resposta), listar, revogar (dono ou admin do escritório), autenticar com as permissões atuais do usuário — fonte única da tela Minha API, do MCP e do `public_api` |
 | `public_api_catalogo`                  | Registro das rotas da API (`Rota`/`Param` → handler do MCP), leitura e validação de parâmetros, teto de página, OpenAPI, resumo por linha e exemplo `curl` — fonte única das rotas e da documentação |
 | `prompt_library_service`               | Biblioteca de IA: visibilidade, edição, versões, favoritos, recomendado, aviso de CPF/CNPJ, campos `{{...}}`, importar/baixar skill do Claude e os comandos do IntellexIA lidos por AST — fonte única da tela `/prompts` e do MCP |
+| `skills_git_client`                    | Skills no GitHub: todo acesso ao `git` por SSH isolado aqui (clone/atualização em `instance/skills_github/`, leitura no commit, commit e `push` sem force, tempo-limite; distingue push recusado, autenticação e rede) |
+| `skills_github_service`                | Skills do escritório ↔ GitHub: pasta ↔ item, trazer, enviar, conflito, aprovação pelos admins, trava, `rodada_completa` (cron) e `sincronizar_agora` (tela). Ver "Biblioteca de IA" |
 | `public_api_campos`                    | Campos de resposta de cada rota da API (`Campo`): conferência contra a resposta real, schema do OpenAPI, tabela e exemplo de JSON da documentação |
 | `peticao_prints_service`               | Prints das petições protocoladas: legendas lidas do .md da Base, figura extraída do PDF do Drive na hora (cache em `instance/prints_peticoes/`), acesso ao PDF por arquivo — fonte única do `prints_das_peticoes`, da rota da API e da imagem na Base. Ver a seção "Prints das petições protocoladas" |
 | `fap_portal_print_service`             | Print da Consulta do FAP ao vivo: valida escritório e CNPJ da base, roda o `fap_portal_navegador` (Playwright) num subprocesso com trava de um navegador por vez, guarda as imagens por 7 dias — fonte única do `print_consulta_fap`, da rota da API e da imagem no Painel FAP. Ver a seção "Print da Consulta do FAP" |
@@ -1400,6 +1430,13 @@ CPF_NOME_LIMITE_DIARIO_MCP=30           # consultas pagas por usuário/dia pelo 
 
 # API do IntellexIA (/api/v1)
 API_LIMITE_POR_MINUTO=120               # por token, em memória por worker
+
+# Skills do escritório ↔ GitHub (opcional — sem REMOTE e LAW_FIRM_ID a sincronização fica desligada)
+SKILLS_GIT_REMOTE=git@github-skills:advrodriguez/skills-intellexia.git
+SKILLS_GIT_BRANCH=main
+SKILLS_GIT_PATH=plugins/intellexia/skills
+SKILLS_GIT_LAW_FIRM_ID=1
+SKILLS_GIT_ENVIAR=false                 # só produção liga (true); hml/dev apenas trazem
 
 # INLABS / Diário Oficial da União (opcional — em branco desativa a captura)
 INLABS_EMAIL=...
