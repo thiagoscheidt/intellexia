@@ -210,6 +210,34 @@ def test_conferencia(a):
     check('dica para a IA', bool(r.get('dica')))
 
 
+def test_vigencia_em_lista(a):
+    print('\n1b) Vigência em lista (RPI-39)')
+    r = svc.conferir(a.id, [
+        {'numero': '6407132987', 'vigencia': '2026'},
+        {'numero': '6407132987', 'vigencia': '2025, 2026'},
+        {'numero': '6407132987', 'vigencia': '2024 a 2026'},
+        {'numero': '6407132987', 'vigencia': ['2026', 2026]},
+        {'numero': '6407132987', 'vigencia': 'vinte e seis'},
+        {'numero': '6407132987', 'vigencia': '2025-2026'},
+    ])
+    it = _por_posicao(r)
+    check('um ano: confere', it[1]['situacao'] == 'confere' and 'vigencia' in it[1]['conferidos'])
+    d = next((x for x in it[2]['divergencias'] if x['campo'] == 'vigencia'), None)
+    check('"2025, 2026": confere cada ano e aponta o que falta',
+          d is not None and d['faltam'] == ['2025'] and d['peticao'] == '2025, 2026', str(it[2]))
+    check('"2025, 2026": não vira "vigência não reconhecida"', 'vigencia' not in _campos(it[2], 'nao_conferidos'))
+    check('"2025, 2026": alertas da 2026 continuam',
+          'indeferido_nas_duas_instancias' in _codigos(it[2]), str(_codigos(it[2])))
+    d = next((x for x in it[3]['divergencias'] if x['campo'] == 'vigencia'), None)
+    check('"2024 a 2026": faixa por extenso', d is not None and d['faltam'] == ['2024', '2025'], str(d))
+    check('lista JSON com o mesmo ano: confere', it[4]['situacao'] == 'confere', str(it[4]['divergencias']))
+    check('sem ano: não conferido', 'vigencia' in _campos(it[5], 'nao_conferidos'), str(it[5]))
+    d = next((x for x in it[6]['divergencias'] if x['campo'] == 'vigencia'), None)
+    check('"2025-2026": os dois anos, não faixa', d is not None and d['faltam'] == ['2025'], str(d))
+    outras = [x for i in r['itens'] for x in i['divergencias'] if x['campo'] != 'vigencia']
+    check('"faltam" só existe na vigência', all(x['faltam'] is None for x in outras))
+
+
 def test_entrada(a):
     print('\n2) Entrada')
     r = svc.conferir(a.id, json.dumps([{'numero': '6407132987'}]))
@@ -285,6 +313,7 @@ def main() -> int:
         a, token = _setup()
         try:
             test_conferencia(a)
+            test_vigencia_em_lista(a)
             test_entrada(a)
             test_api(a, token)
             test_revisor()

@@ -192,6 +192,28 @@ def _estabelecimentos_sincronizados(law_firm_id, pares) -> set[tuple[int, str]]:
 
 # ── comparação ───────────────────────────────────────────────────────────────
 
+# RPI-39: o mesmo benefício costuma ir para duas ou três vigências na petição,
+# escritas juntas — "2023, 2024", "2023 e 2024", "2023/2024" ou "2023 a 2025".
+_ANO_VIGENCIA = re.compile(r'(?<!\d)((?:19|20)\d{2})(?!\d)')
+_FAIXA_VIGENCIA = re.compile(r'(?<!\d)((?:19|20)\d{2})\s+(?:a|até|ate)\s+((?:19|20)\d{2})(?!\d)', re.IGNORECASE)
+
+
+def _anos_vigencia(valor) -> list[int]:
+    """Os anos de vigência informados, em ordem; ``[]`` quando não há ano reconhecível.
+
+    Faixa só por extenso ("2023 a 2025"): no hífen e na barra, "2023-2025" e
+    "2023/2025" são lidos como os dois anos, não como faixa — ler 2024 ali
+    apontaria falta de um ano que a petição não pediu.
+    """
+    texto = ', '.join(str(v) for v in valor) if isinstance(valor, (list, tuple, set)) else str(valor or '')
+    anos = {int(a) for a in _ANO_VIGENCIA.findall(texto)}
+    for m in _FAIXA_VIGENCIA.finditer(texto):
+        inicio, fim = int(m.group(1)), int(m.group(2))
+        if inicio <= fim <= inicio + 10:
+            anos.update(range(inicio, fim + 1))
+    return sorted(anos)
+
+
 def _valores_base(campo, central, calculo, nomes) -> set:
     registros = central + calculo
     if campo == 'vigencia':
@@ -232,8 +254,10 @@ def _comparar(campo, bruto, base: set):
             return d in {c[:8] for c in base}, bruto
         return None, f'CNPJ com {len(d)} dígitos (esperado 14, ou 8 da raiz)'
     if campo == 'vigencia':
-        d = apenas_digitos(bruto)
-        return (int(d) in base, bruto) if len(d) == 4 else (None, f'vigência não reconhecida ("{bruto}")')
+        anos = _anos_vigencia(bruto)
+        if not anos:
+            return None, f'vigência não reconhecida ("{bruto}")'
+        return all(a in base for a in anos), (', '.join(str(a) for a in anos) if len(anos) > 1 else bruto)
     if campo == 'nome':
         pet = _nome_tokens(bruto)
         if not pet:
@@ -243,11 +267,11 @@ def _comparar(campo, bruto, base: set):
     return (d in base, bruto) if d else (None, f'{_ROTULOS[campo]} sem dígitos')
 
 
-def _alertas(central, calculo, sincronizados, vigencia_pedida) -> list[dict]:
+def _alertas(central, calculo, sincronizados, vigencias_pedidas: set) -> list[dict]:
     alertas = []
-    if vigencia_pedida is not None:
-        so_da_vigencia = [r for r in calculo if r['vigencia'] == vigencia_pedida]
-        central_vig = [r for r in central if vigencia_pedida in r['vigencias']]
+    if vigencias_pedidas:
+        so_da_vigencia = [r for r in calculo if r['vigencia'] in vigencias_pedidas]
+        central_vig = [r for r in central if vigencias_pedidas & set(r['vigencias'])]
         if so_da_vigencia or central_vig:
             calculo, central = so_da_vigencia, central_vig
 
@@ -371,13 +395,15 @@ def conferir(law_firm_id: int, beneficios) -> dict:
                 item['divergencias'].append({
                     'campo': campo, 'peticao': exibido,
                     'base': sorted(_exibir(campo, v) for v in base),
+                    # RPI-39: com mais de um ano, qual deles a base não tem.
+                    'faltam': ([str(a) for a in _anos_vigencia(bruto) if a not in base]
+                               if campo == 'vigencia' else None),
                 })
         if item['divergencias']:
             item['situacao'] = 'divergente'
 
-        vig = apenas_digitos(e.get('vigencia'))
         item['alertas'] = _alertas(regs_central, regs_calculo, sincronizados,
-                                   int(vig) if len(vig) == 4 else None)
+                                   set(_anos_vigencia(e.get('vigencia'))))
         item['central'] = [_registro_central(r) for r in regs_central]
         item['calculo'] = [_registro_calculo(r) for r in regs_calculo]
 

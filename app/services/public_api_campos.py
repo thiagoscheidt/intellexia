@@ -501,7 +501,9 @@ CONFERIR_BENEFICIOS = (
        _l('divergencias', 'Campos que não batem.',
           _t('campo', 'cpf, nit, especie, dib, dcb, nascimento, cnpj, vigencia, nome ou cat.'),
           _t('peticao', 'Valor informado (espécie já normalizada).'),
-          _l('base', 'Valores que a base tem para o campo.')),
+          _l('base', 'Valores que a base tem para o campo.'),
+          _l('faltam', 'Só na vigência: os anos informados que a base não tem (com mais de um ano, '
+             'ex.: "2023, 2024").')),
        _l('alertas', 'O que a base diz do benefício, mesmo com os dados conferindo.',
           _t('codigo', 'excluido_do_calculo, ausente_no_calculo_atual, nao_contestado, fora_do_calculo, '
              'cnpj_atribuido_diferente, deferido, indeferido_nas_duas_instancias, nao_encontrado ou '
@@ -672,7 +674,7 @@ JURIS_PANORAMA = (
        _t('resultado_do_acordao', 'Resultado do acórdão.'), _t('citacao', 'Citação pronta.'),
        _t('url', 'Endereço no IntellexIA.')),
     _i('total_viradas', 'Total de viradas no acórdão.'),
-    _l('favoraveis_mais_recentes', 'As 8 favoráveis (ou parciais) mais recentes.', *DECISAO_ITEM),
+    _l('favoraveis_mais_recentes', 'As 8 favoráveis (ou parciais) mais recentes, pelo resultado que contam no placar: com tese no filtro, o daquela tese.', *DECISAO_ITEM),
     _t('observacao', 'Como as teses do catálogo são contadas.'),
 )
 

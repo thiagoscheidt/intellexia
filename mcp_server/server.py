@@ -742,7 +742,9 @@ def conferir_dados_beneficios(beneficios: list[dict | str] | str) -> dict:
         beneficios: Lista (até 500) de números de benefício ou de objetos com
             "numero" e o que a fonte disser de cada um: cpf, nit, especie (B91...
             B94), dib, dcb, nascimento, cnpj (14 dígitos ou a raiz de 8),
-            vigencia, nome, cat. Mande só o que a fonte traz, como ela traz —
+            vigencia (um ano ou vários: "2023, 2024", "2023 a 2025" — cada
+            ano é conferido e a divergência diz em "faltam" qual não está na
+            base), nome, cat. Mande só o que a fonte traz, como ela traz —
             ex.: [{"numero": "640.713.298-7", "cpf": "012.345.678-90",
             "especie": "B94", "dib": "01/09/2023"}, "6222222222"].
     """
