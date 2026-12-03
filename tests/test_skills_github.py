@@ -5,13 +5,22 @@ Skills do escritório sincronizadas com o GitHub: formato, git, sincronização.
     uv run python tests/test_skills_github.py
 """
 
+import io
+import shutil
+import subprocess
 import sys
+import tempfile
+import zipfile
 from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import skills_github_fixtures as fx
 from app.services import skills_github_formato as fmt
+from app.services import skills_git_client as gc
 
 _falhas = []
 
@@ -61,8 +70,53 @@ def test_formato():
     check('pasta ↔ slug', fmt.pasta_para_slug('fap-juris') == 'fap_juris' and fmt.slug_para_pasta('triagem_fap') == 'triagem-fap')
 
 
+def test_git_client(tmp):
+    print('\n== Cliente git ==')
+    remoto = fx.criar_remoto(tmp)
+    repo = gc.RepositorioSkills(str(remoto), 'main', tmp / 'copia.git', timeout=30)
+    head = repo.atualizar()
+    esperado = subprocess.run(['git', '-C', str(remoto), 'rev-parse', 'main'], capture_output=True, text=True).stdout.strip()
+    check('atualizar devolve o sha do remoto', head == esperado)
+    check('head sem rede', repo.head() == head)
+    pasta = fx.RAIZ + '/organizacao-da-inicial'
+    arqs = repo.arquivos(head, pasta)
+    check('arquivos relativos ao prefixo', {'SKILL.md', 'scripts/grifo.py', 'teses/trajeto.md'} <= set(arqs), str(arqs))
+    check('ler devolve os bytes', repo.ler(head, pasta + '/scripts/grifo.py') == fx.GRIFO)
+    check('ultimo autor', repo.ultimo_autor(head, pasta) == fx.AUTOR_PADRAO)
+    zb = zipfile.ZipFile(io.BytesIO(repo.zip_da_pasta(head, pasta, 'organizacao-da-inicial'))).namelist()
+    check('zip da pasta', 'organizacao-da-inicial/scripts/grifo.py' in zb, str(zb))
+
+    n0 = fx.contar_commits(remoto)
+    fap = fx.RAIZ + '/fap-juris/SKILL.md'
+    novo = repo.enviar(head, {fap: b'novo'}, 'msg', ('Ana', 'ana@x'))
+    check('enviar soma 1 commit', fx.contar_commits(remoto) == n0 + 1)
+    check('conteudo enviado', fx.ler_remoto(remoto, fap) == b'novo')
+    autor = subprocess.run(['git', '-C', str(remoto), 'log', '-1', '--format=%an|%ae|%cn'], capture_output=True, text=True).stdout.strip()
+    check('autor do commit', autor == 'Ana|ana@x|Ana', autor)
+    check('ref remota atualizada', repo.head() == novo)
+
+    novo2 = repo.enviar(novo, {pasta + '/teses/trajeto.md': b'outra'}, 'm2', ('Ana', 'ana@x'))
+    modo = subprocess.run(['git', '--git-dir', str(remoto), 'ls-tree', 'main', pasta + '/scripts/grifo.py'], capture_output=True, text=True).stdout
+    check('modo 100755 mantido', modo.startswith('100755'), modo)
+    novo3 = repo.enviar(novo2, {pasta + '/teses/trajeto.md': None}, 'm3', ('Ana', 'ana@x'))
+    check('remoção apaga o arquivo', fx.ler_remoto(remoto, pasta + '/teses/trajeto.md') is None)
+
+    fx.commit_externo(remoto, {'README.md': b'mudou\n'}, 'externo')
+    antes = fx.contar_commits(remoto)
+    check('push sobre base velha é recusado', _levanta(gc.PushRecusado, repo.enviar, novo3, {fap: b'x'}, 'm', ('Ana', 'ana@x')))
+    check('remoto não mudou', fx.contar_commits(remoto) == antes and fx.ler_remoto(remoto, fap) == b'novo')
+
+    ruim = gc.RepositorioSkills(str(tmp / 'nao-existe.git'), 'main', tmp / 'copia2.git', timeout=30)
+    check('remoto inexistente é SemAcesso', _levanta(gc.SemAcesso, ruim.atualizar))
+
+
 def main():
     test_formato()
+    tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
+    try:
+        test_git_client(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     if _falhas:
         print(f'\n{len(_falhas)} falha(s): ' + '; '.join(_falhas))
         sys.exit(1)
