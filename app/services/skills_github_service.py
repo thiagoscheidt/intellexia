@@ -815,12 +815,29 @@ def _usuario_do_envio(ligacao) -> User | None:
     return user if user is not None and user.law_firm_id == ligacao.law_firm_id else None
 
 
+def _filtro_pendentes(law_firm_id: int) -> tuple:
+    """Linhas que o cron reenvia: envio pendente ou parado por falta de acesso."""
+    return (PromptLibraryGithub.law_firm_id == law_firm_id,
+            PromptLibraryGithub.pasta.isnot(None),
+            # Edição de não-admin aguardando aprovação só sai pela aprovação.
+            PromptLibraryGithub.pedido_estado != 'aguardando',
+            db.or_(PromptLibraryGithub.estado == 'pendente',
+                   db.and_(PromptLibraryGithub.estado == 'erro',
+                           PromptLibraryGithub.mensagem == MENSAGEM_SEM_ACESSO)))
+
+
+def envios_pendentes(law_firm_id: int) -> int:
+    """Quantos envios a próxima rodada automática vai tentar (um ``COUNT``)."""
+    return (db.session.query(func.count(PromptLibraryGithub.id))
+            .filter(*_filtro_pendentes(law_firm_id)).scalar()) or 0
+
+
 def enviar_pendentes(cfg: Config | None = None, esperar: bool = True, timeout: int = 60) -> dict:
     """Reenvia as skills com envio pendente (e as que pararam por falta de acesso).
 
-    Usado pelo cron e pelo "Sincronizar agora", que já seguram a trava (ela é
-    reentrante). Com ``esperar=False`` e trava ocupada por outro, levanta
-    ``TravaOcupada``.
+    Só o cron (``rodada_completa``): a tela não envia em lote, porque vários
+    ``push`` seguidos não cabem no tempo de uma requisição. Reentrante na trava;
+    com ``esperar=False`` e trava ocupada por outro, levanta ``TravaOcupada``.
     """
     cfg = cfg or configuracao()
     resumo = {'enviadas': 0, 'falhas': 0}
@@ -828,14 +845,7 @@ def enviar_pendentes(cfg: Config | None = None, esperar: bool = True, timeout: i
         return resumo
     with trava(cfg, esperar):
         ids = [i for (i,) in db.session.query(PromptLibraryGithub.id).filter(
-            PromptLibraryGithub.law_firm_id == cfg.law_firm_id,
-            PromptLibraryGithub.pasta.isnot(None),
-            # Edição de não-admin aguardando aprovação só sai pela aprovação.
-            PromptLibraryGithub.pedido_estado != 'aguardando',
-            db.or_(PromptLibraryGithub.estado == 'pendente',
-                   db.and_(PromptLibraryGithub.estado == 'erro',
-                           PromptLibraryGithub.mensagem == MENSAGEM_SEM_ACESSO)),
-        ).order_by(PromptLibraryGithub.id)]
+            *_filtro_pendentes(cfg.law_firm_id)).order_by(PromptLibraryGithub.id)]
         for ligacao_id in ids:
             ligacao = db.session.get(PromptLibraryGithub, ligacao_id)
             item = db.session.get(PromptLibraryItem, ligacao.item_id) if ligacao is not None else None
@@ -1450,6 +1460,11 @@ def contexto_da_lista(law_firm_id: int) -> dict:
             'sincronizados': {i for i, lg in ligacoes.items() if lg.pasta is not None}}
 
 
+def _so_no_github(item, ligacao) -> list[str]:
+    anexos_do_item = {a['nome'] for a in svc.anexos(item)}
+    return [c for c in sorted(_mapa(ligacao.arquivos_json)) if not _editavel_pelo_nome(c, anexos_do_item)]
+
+
 def resumo_para_tela(item, user, ligacao=_SEM, cfg=_SEM, com_arquivos: bool = False) -> dict | None:
     """O bloco "Claude do escritório" do card e do editor; ``None`` quando não há o que mostrar.
 
@@ -1489,6 +1504,9 @@ def resumo_para_tela(item, user, ligacao=_SEM, cfg=_SEM, com_arquivos: bool = Fa
         'versao_atual': item.versao or 1,
         'pasta': ligacao.pasta if ligacao is not None else None,
         'url_github': url_github(cfg, ligacao.pasta) if sincronizada else None,
+        # Scripts e modelos que só existem no GitHub (pelo ``arquivos_json``, sem git):
+        # a confirmação de arquivar ou tornar pessoal diz que vão embora junto.
+        'so_no_github': _so_no_github(item, ligacao) if sincronizada else [],
         'arquivos': arquivos,
         'erro_arquivos': erro_arquivos,
         'eh_admin': eh_admin,
@@ -1508,9 +1526,20 @@ def _textos_da_skill(descricao, corpo, anexos: list[dict]) -> dict[str, str]:
     return textos
 
 
+DIFERENCA_MAX_LINHAS = 2000
+DIFERENCA_MAX_BYTES = 200_000
+TELA_DIFERENCA_CORTADA = ('… diferença cortada: mostradas as primeiras {linhas} linhas. '
+                          'Baixe a skill ou veja as versões para conferir o resto.')
+
+
 def diferenca_do_pedido(item) -> str:
     """``diff`` unificado entre o que está publicado (``SKILL.md`` + anexos da
-    ``versao_publicada``) e o texto atual do item; skill nova compara com nada."""
+    ``versao_publicada``) e o texto atual do item; skill nova compara com nada.
+
+    Limitado a ``DIFERENCA_MAX_LINHAS`` linhas e ``DIFERENCA_MAX_BYTES`` bytes
+    (corpo de 200 mil caracteres e anexos somando 1 milhão): passou disso, o
+    resto é cortado com um aviso no fim.
+    """
     ligacao = link(item)
     antes: dict[str, str] = {}
     if ligacao is not None and ligacao.pasta is not None and ligacao.versao_publicada:
@@ -1520,7 +1549,7 @@ def diferenca_do_pedido(item) -> str:
         if publicada is not None:
             antes = _textos_da_skill(publicada.descricao, publicada.corpo, svc.anexos(publicada))
     depois = _textos_da_skill(item.descricao, item.corpo, svc.anexos(item))
-    partes = []
+    saida, n_linhas, n_bytes = [], 0, 0
     for nome in sorted(set(antes) | set(depois), key=lambda n: (n != 'SKILL.md', n)):
         a, d = antes.get(nome), depois.get(nome)
         if a == d:
@@ -1528,8 +1557,16 @@ def diferenca_do_pedido(item) -> str:
         linhas = difflib.unified_diff((a or '').splitlines(keepends=True), (d or '').splitlines(keepends=True),
                                       fromfile=f'a/{nome}' if a is not None else '/dev/null',
                                       tofile=f'b/{nome}' if d is not None else '/dev/null')
-        partes.append(''.join(linha if linha.endswith('\n') else linha + '\n' for linha in linhas))
-    return ''.join(partes) or TELA_SEM_DIFERENCA
+        for linha in linhas:
+            linha = linha if linha.endswith('\n') else linha + '\n'
+            tamanho = len(linha.encode('utf-8'))
+            if n_linhas >= DIFERENCA_MAX_LINHAS or n_bytes + tamanho > DIFERENCA_MAX_BYTES:
+                saida.append(TELA_DIFERENCA_CORTADA.format(linhas=n_linhas) + '\n')
+                return ''.join(saida)
+            saida.append(linha)
+            n_linhas += 1
+            n_bytes += tamanho
+    return ''.join(saida) or TELA_SEM_DIFERENCA
 
 
 def aviso_do_salvar(item) -> tuple[str, str] | None:
@@ -1553,13 +1590,32 @@ def aviso_do_salvar(item) -> tuple[str, str] | None:
     return None
 
 
-def sincronizar_agora(cfg: Config | None = None) -> dict:
-    """"Sincronizar agora" da tela: a rodada do cron (trazer + reenviar pendentes)
-    com a trava, sem esperar por outra sincronização (``TravaOcupada``)."""
+TIMEOUT_TELA = 15
+
+
+def sincronizar_agora(cfg: Config | None = None, timeout: int = TIMEOUT_TELA) -> dict:
+    """"Sincronizar agora" da tela: só traz do GitHub (``git`` com 15 s), com a
+    trava e sem esperar por outra sincronização (``TravaOcupada``).
+
+    Não reenvia os pendentes: vários ``push`` seguidos passariam do tempo da
+    requisição, e o worker morto entre o ``push`` e o banco deixaria a linha
+    errada. Eles ficam para o cron; ``resumo['pendentes']`` diz quantos.
+    """
     cfg = cfg or configuracao()
     if cfg is None:
         raise svc.ErroBiblioteca(MENSAGEM_RECURSO_DESLIGADO)
     with trava(cfg, esperar=False):
-        resumo = trazer(cfg)
-        resumo.update(enviar_pendentes(cfg, esperar=False))
+        resumo = trazer(cfg, timeout=timeout)
+    resumo['pendentes'] = envios_pendentes(cfg.law_firm_id) if cfg.enviar else 0
+    return resumo
+
+
+def rodada_completa(cfg: Config | None = None, esperar: bool = True, timeout: int = 60) -> dict:
+    """A rodada do cron: trazer + reenviar pendentes, tudo dentro da trava."""
+    cfg = cfg or configuracao()
+    if cfg is None:
+        raise svc.ErroBiblioteca(MENSAGEM_RECURSO_DESLIGADO)
+    with trava(cfg, esperar=esperar):
+        resumo = trazer(cfg, timeout=timeout)
+        resumo.update(enviar_pendentes(cfg, esperar=esperar, timeout=timeout))
     return resumo

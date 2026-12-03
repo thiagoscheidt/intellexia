@@ -405,10 +405,11 @@ def sincronizar_github():
         return voltar
     partes = [f'{resumo["novas"]} nova(s)', f'{resumo["atualizadas"]} atualizada(s)',
               f'{resumo["arquivadas"]} arquivada(s)']
-    if resumo.get('enviadas') or resumo.get('falhas'):
-        partes.append(f'{resumo.get("enviadas", 0)} enviada(s)')
     flash('Sincronizado com o GitHub: ' + ', '.join(partes) + '.', 'success')
-    if resumo['erros'] or resumo.get('falhas'):
+    if resumo.get('pendentes'):
+        # A tela só traz: os envios pendentes saem pelo cron (vários push não cabem na requisição).
+        flash(f'{resumo["pendentes"]} envio(s) pendente(s) seguem na próxima rodada automática.', 'info')
+    if resumo['erros']:
         flash('Algumas skills ficaram com problema; o motivo aparece em cada uma. '
               + '; '.join(resumo['erros'][:3]), 'warning')
     return voltar

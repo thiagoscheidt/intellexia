@@ -10,6 +10,14 @@
 {%- else -%}bi-check2-circle{%- endif -%}
 {%- endmacro %}
 
+{#- Texto do confirm() de arquivar / tornar pessoal uma skill publicada: ela sai
+    do Claude de todos, e os arquivos que só existem no GitHub vão junto. Sem
+    aspas retas no texto: ele entra num atributo. -#}
+{% macro confirmacao_saida(i, acao) -%}
+{{ acao }} “{{ i.titulo }}”? Ela sai do Claude do escritório: a pasta {{ i.github.pasta }} e os arquivos dela são apagados do GitHub, e a skill some do Claude de todos.
+{%- if i.github.so_no_github %} Vão junto arquivos que só existem no GitHub e não ficam guardados aqui: {{ i.github.so_no_github|join(', ') }}.{% endif %}
+{%- endmacro %}
+
 {% macro selo_card(i) %}
 {%- set g = i.github -%}
 {%- if g -%}

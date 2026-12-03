@@ -596,6 +596,11 @@ def serializar(item, user: User, favs: set[int] | None = None, autores: dict | N
     o lê uma vez); sem ele, o item consulta a própria linha de sincronização."""
     from app.services import skills_github_service as sgs  # import tardio: aquele módulo importa este
     autor = (autores or {}).get(item.owner_id) if autores is not None else item.owner
+    # Selo, estado e pedido do Claude do escritório (GitHub); None com o recurso desligado.
+    resumo_github = (sgs.resumo_para_tela(item, user, ligacao=github['ligacoes'].get(item.id), cfg=github['cfg'])
+                     if github is not None else sgs.resumo_para_tela(item, user))
+    # Skill publicada no Claude do escritório não tem dono: é do escritório, não de um ex-integrante.
+    sem_dono = 'Escritório' if resumo_github and resumo_github['sincronizada'] else 'Ex-integrante do escritório'
     rotulo, icone, cor = AREAS.get(item.area, AREAS['geral'])
     lista_anexos = anexos(item)
     usadas, ignoradas = ferramentas_do_texto(_texto_com_anexos(item.corpo, lista_anexos),
@@ -626,14 +631,12 @@ def serializar(item, user: User, favs: set[int] | None = None, autores: dict | N
         'meu': item.owner_id == user.id,
         'pode_editar': pode_editar(item, user, github['sincronizados'] if github is not None else None),
         'favorito': item.id in (favs or set()),
-        'autor': autor.name if autor else 'Ex-integrante do escritório',
+        'autor': autor.name if autor else sem_dono,
         'autor_id': autor.id if autor else None,
         'autor_foto': getattr(autor, 'google_picture_url', None) if autor else None,
         'atualizado_em': item.updated_at.isoformat() + 'Z' if item.updated_at else None,
         'sistema': False,
-        # Selo, estado e pedido do Claude do escritório (GitHub); None com o recurso desligado.
-        'github': (sgs.resumo_para_tela(item, user, ligacao=github['ligacoes'].get(item.id), cfg=github['cfg'])
-                   if github is not None else sgs.resumo_para_tela(item, user)),
+        'github': resumo_github,
     }
 
 

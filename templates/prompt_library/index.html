@@ -2,7 +2,7 @@
 
 {% from "partials/user_avatar.html" import user_avatar %}
 {% from "prompt_library/_ferramentas.html" import modal_ferramentas %}
-{% from "prompt_library/_github.html" import selo_card %}
+{% from "prompt_library/_github.html" import selo_card, confirmacao_saida %}
 
 {% block title %}Biblioteca de IA{% endblock %}
 
@@ -17,6 +17,8 @@
   {%- if i.visibilidade == 'escritorio' %}{% set _ = abas.append('escritorio') %}{% endif -%}
   {%- if i.favorito %}{% set _ = abas.append('favoritos') %}{% endif -%}
 {%- endif %}
+{#- Skill publicada no Claude do escritório: sair dela (arquivar, tornar pessoal) apaga a pasta no GitHub, só admin. -#}
+{%- set publicada = i.github and i.github.sincronizada -%}
 <article class="plb-card{% if i.recomendado %} rec{% endif %}" id="item-{{ i.id }}" data-id="{{ i.id }}"
          data-abas="{{ abas|join(' ') }}" data-tipo="{{ i.tipo }}" data-area="{{ i.area }}"
          data-rec="{{ 1 if i.recomendado else 0 }}" data-usa="{{ 1 if (i.usa_intellexia or i.ferramentas) else 0 }}"
@@ -83,16 +85,18 @@
           {% if i.visibilidade == 'pessoal' %}
           <li><button type="button" class="dropdown-item" data-acao="{{ url_for('prompt_library.visibilidade', item_id=i.id) }}" data-visibilidade="escritorio"><i class="bi bi-people me-2"></i>Compartilhar com o escritório</button></li>
           {% else %}
-          <li><button type="button" class="dropdown-item" data-acao="{{ url_for('prompt_library.visibilidade', item_id=i.id) }}" data-visibilidade="pessoal" data-confirmar="Tornar pessoal? Os colegas deixam de ver este item."><i class="bi bi-lock me-2"></i>Tornar pessoal</button></li>
+          {% if not publicada or i.github.eh_admin %}
+          <li><button type="button" class="dropdown-item" data-acao="{{ url_for('prompt_library.visibilidade', item_id=i.id) }}" data-visibilidade="pessoal" data-confirmar="{{ confirmacao_saida(i, 'Tornar pessoal') if publicada else 'Tornar pessoal? Os colegas deixam de ver este item.' }}"><i class="bi bi-lock me-2"></i>Tornar pessoal</button></li>
+          {% endif %}
           {% endif %}
         {% endif %}
         {% if eh_admin and i.visibilidade == 'escritorio' %}
         <li><button type="button" class="dropdown-item" data-acao="{{ url_for('prompt_library.recomendar', item_id=i.id) }}" data-valor="{{ 0 if i.recomendado else 1 }}"><i class="bi bi-patch-check me-2"></i>{{ 'Retirar recomendação' if i.recomendado else 'Recomendar ao escritório' }}</button></li>
         {% endif %}
         <li><a class="dropdown-item" href="{{ url_for('prompt_library.baixar_skill', item_id=i.id) }}"><i class="bi bi-file-zip me-2"></i>Baixar como skill do Claude</a></li>
-        {% if i.pode_editar %}
+        {% if i.pode_editar and (not publicada or i.github.eh_admin) %}
         <li><hr class="dropdown-divider"></li>
-        <li><button type="button" class="dropdown-item text-danger" data-acao="{{ url_for('prompt_library.arquivar', item_id=i.id) }}" data-confirmar="Tirar “{{ i.titulo }}” da biblioteca?"><i class="bi bi-archive me-2"></i>Arquivar</button></li>
+        <li><button type="button" class="dropdown-item text-danger" data-acao="{{ url_for('prompt_library.arquivar', item_id=i.id) }}" data-confirmar="{{ confirmacao_saida(i, 'Arquivar') if publicada else 'Tirar “' ~ i.titulo ~ '” da biblioteca?' }}"><i class="bi bi-archive me-2"></i>Arquivar</button></li>
         {% endif %}
         {% endif %}
       </ul>

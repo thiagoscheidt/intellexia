@@ -1616,6 +1616,74 @@ def test_tela(tmp, firm, us):
         ca.post('/prompts/github/sincronizar')
         check('admin sincroniza', bool(flashes(ca, 'success'))
               and any(a['nome'] == 'teses.md' for a in svc.anexos(item('fap_juris'))))
+
+        # A tela só traz: envio pendente fica para o cron, sem push na requisição.
+        lg_org = ligacao_do(org_id)
+        lg_org.estado = 'pendente'
+        db.session.commit()
+        pushes = []
+        enviar_original = gc.RepositorioSkills.enviar
+
+        def _espiar_envio(self, *a, **k):
+            pushes.append(a)
+            return enviar_original(self, *a, **k)
+        gc.RepositorioSkills.enviar = _espiar_envio
+        n = fx.contar_commits(remoto)
+        try:
+            ca.post('/prompts/github/sincronizar')
+        finally:
+            gc.RepositorioSkills.enviar = enviar_original
+        infos = flashes(ca, 'info')
+        check('sincronizar na tela: nenhum push com linha pendente', not pushes and fx.contar_commits(remoto) == n
+              and ligacao_do(org_id).estado == 'pendente', str(pushes))
+        check('sincronizar na tela: avisa os envios pendentes',
+              any('1 envio(s) pendente(s) seguem na próxima rodada automática' in m for m in infos), str(infos))
+        resumo = sgs.rodada_completa()
+        check('rodada do cron reenvia o pendente', resumo.get('enviadas') == 1 and ligacao_do(org_id).estado == 'ok',
+              str(resumo))
+
+        # Diferença do pedido com teto de linhas e de bytes.
+        longa = skill_nova(lawyer, 'Longa', 'longa')
+        longa.corpo = ''.join(f'linha {k}\n' for k in range(3000))
+        db.session.commit()
+        dif = sgs.diferenca_do_pedido(longa)
+        check('diferença cortada em linhas', dif.count('\n') <= sgs.DIFERENCA_MAX_LINHAS + 1
+              and 'diferença cortada' in dif.splitlines()[-1], str(dif.count('\n')))
+        longa.corpo = ''.join('ç' * 1500 + '\n' for _ in range(100))
+        db.session.commit()
+        dif = sgs.diferenca_do_pedido(longa)
+        check('diferença cortada em bytes', len(dif.encode('utf-8')) <= sgs.DIFERENCA_MAX_BYTES + 500
+              and 'diferença cortada' in dif.splitlines()[-1], str(len(dif.encode('utf-8'))))
+        pequena = sgs.diferenca_do_pedido(item('fap_juris'))
+        check('diferença pequena não é cortada', 'diferença cortada' not in pequena)
+        svc.arquivar(longa, lawyer)
+
+        # Autor da skill publicada: o escritório, na tela e no MCP.
+        def card(html, item_id):
+            m = re.search(rf'<article class="plb-card[^"]*" id="item-{item_id}".*?</article>', html, re.S)
+            return m.group(0) if m else ''
+        html = ca.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        c_org = card(html, org_id)
+        check('card da skill publicada: autor "Escritório"', 'Escritório' in c_org
+              and 'Ex-integrante' not in c_org, c_org[:200])
+        from mcp_server.tools import prompt_library as tools_mcp
+        de = {i['titulo']: i['de'] for i in tools_mcp.biblioteca_prompts_handler(firm.id, lawyer.id)['itens']}
+        check('MCP: "de" da skill publicada é "Escritório"', de.get(item('organizacao_da_inicial').titulo)
+              == 'Escritório', str(de))
+
+        # Arquivar skill publicada: confirmação diz que sai do Claude e lista o que só está no GitHub.
+        conf = re.search(r'data-acao="/prompts/%d/arquivar" data-confirmar="([^"]*)"' % org_id, c_org)
+        texto_conf = conf.group(1) if conf else ''
+        check('arquivar publicada: confirmação fala do Claude do escritório e do GitHub',
+              'Ela sai do Claude do escritório' in texto_conf and 'apagados do GitHub' in texto_conf, texto_conf)
+        check('arquivar publicada: lista os arquivos só no GitHub', 'scripts/grifo.py' in texto_conf
+              and 'teses/trajeto.md' not in texto_conf, texto_conf)
+        c_cri = card(html, cri_id)
+        check('lista do .docx e da Planilha, não do Modelo', 'assets/modelo.docx' in c_cri and 'Planilha' in c_cri
+              and 'Modelo,' not in c_cri.split('só existem no GitHub')[-1].split('"')[0])
+        html_l = cl.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        check('lawyer: sem Arquivar na skill publicada', f'/prompts/{org_id}/arquivar' not in card(html_l, org_id)
+              and 'Arquivar' not in card(html_l, org_id))
         cfg = sgs.configuracao()
         pronto, soltar = threading.Event(), threading.Event()
 
