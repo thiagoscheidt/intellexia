@@ -527,10 +527,10 @@ def _corpo_publicado(item, link, corpo_head: str) -> str:
     return v.corpo if v is not None else corpo_head
 
 
-def _mudancas_dos_anexos(item, conteudos: dict, base: str) -> dict:
+def _mudancas_dos_anexos(anexos_item: list[dict], conteudos: dict, base: str) -> dict:
     """Anexos de texto que mudaram, entraram ou saíram; script e binário nunca entram."""
     mudancas = {}
-    do_item = {a['nome']: str(a.get('conteudo') or '').encode('utf-8') for a in svc.anexos(item)}
+    do_item = {a['nome']: str(a.get('conteudo') or '').encode('utf-8') for a in anexos_item}
     for nome, conteudo in do_item.items():
         if nome == 'SKILL.md' or not _nome_seguro(nome) or not fmt.eh_editavel(nome, conteudo):
             continue
@@ -569,9 +569,42 @@ def _conflito_no_envio(repo, cfg: Config, item, link, head: str, arquivos: dict)
     return None
 
 
+def _numero(versao: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in versao.split('.'))
+
+
+def _corpo_para_subir(corpo: str, corpo_publicado: str) -> str:
+    """Edição feita sobre o texto de antes do último envio (versão menor que a
+    publicada) segue a numeração publicada, em vez de voltar a versão."""
+    atual, publicada = fmt.versao_da_skill(corpo), fmt.versao_da_skill(corpo_publicado)
+    if atual and publicada and _numero(atual) < _numero(publicada):
+        return corpo.replace(f'Versão {atual} · ', f'Versão {publicada} · ', 1)
+    return corpo
+
+
+def _concluir(link, item_id: int, versao_enviada: int) -> str:
+    """Fecha o envio da versão ``versao_enviada``: ``ok`` só se ela ainda é a do item.
+
+    Outra edição salva durante o envio (que achou a trava ocupada) fica
+    ``pendente``, para o cron publicá-la; nunca é dada como publicada.
+    """
+    link.versao_publicada = versao_enviada
+    db.session.commit()  # nova transação: a leitura abaixo vê o que foi salvo depois
+    atual = (db.session.query(PromptLibraryItem.versao).filter(PromptLibraryItem.id == item_id)
+             .with_for_update().scalar())
+    if atual == versao_enviada:
+        return _gravar_estado(link, 'ok', None)
+    return _pendente(link, 'nova edição salva durante o envio')
+
+
 def _tentar_envio(repo, cfg: Config, item, link, autor: tuple[str, str]) -> str:
-    """Uma tentativa: ``fetch``, conflito, mudanças, versões e ``push``."""
+    """Uma tentativa: ``fetch``, conflito, mudanças, versões e ``push``.
+
+    O texto enviado é um retrato do item (``versao_enviada``): outra edição
+    salva no meio do envio nunca é sobrescrita nem dada como publicada.
+    """
     base = f'{cfg.pasta}/{link.pasta}'
+    db.session.refresh(item)
     head = repo.atualizar()
     arquivos = repo.arquivos(head, base)
     if 'SKILL.md' not in arquivos:
@@ -582,32 +615,48 @@ def _tentar_envio(repo, cfg: Config, item, link, autor: tuple[str, str]) -> str:
         if _conflito_no_envio(repo, cfg, item, link, head, arquivos) == 'conflito':
             return 'conflito'
 
+    # Retrato do item: depois de qualquer commit desta função o objeto é
+    # relido do banco e pode já trazer uma edição posterior.
+    item_id, law_firm_id = item.id, item.law_firm_id
+    versao_enviada, corpo_item, descricao_item = item.versao, item.corpo, item.descricao
+    anexos_item = svc.anexos(item)
+    if svc.dados_pessoais(descricao_item or '', corpo_item or '',
+                          *[str(a.get('conteudo') or '') for a in anexos_item]):
+        return _gravar_estado(link, 'erro', MENSAGEM_DADOS_PESSOAIS)
+
     conteudos = {c: repo.ler(head, f'{base}/{c}') for c in arquivos}
     bruto, meta, corpo_head = fmt.separar_skill_md(conteudos['SKILL.md'].decode('utf-8'))
     descricao_head = '' if meta.get('description') is None else str(meta.get('description')).strip()
-    descricao_mudou = (descricao_head or None) != (item.descricao or None)
-    mudancas = _mudancas_dos_anexos(item, conteudos, base)
-    if not mudancas and not descricao_mudou and corpo_head == item.corpo:
+    descricao_mudou = (descricao_head or None) != (descricao_item or None)
+    mudancas = _mudancas_dos_anexos(anexos_item, conteudos, base)
+    if not mudancas and not descricao_mudou and corpo_head == corpo_item:
         # Nada a publicar: zero commits.
-        link.versao_publicada = item.versao
-        return _gravar_estado(link, 'ok', None)
+        return _concluir(link, item_id, versao_enviada)
 
-    corpo, versao_skill = fmt.subir_versao_skill(item.corpo, _corpo_publicado(item, link, corpo_head),
+    publicado = _corpo_publicado(item, link, corpo_head)
+    corpo, versao_skill = fmt.subir_versao_skill(_corpo_para_subir(corpo_item, publicado), publicado,
                                                  now_sp().date())
-    if corpo != item.corpo:
-        # A versão nova vai também para o item e para a última versão do
+    if corpo != corpo_item:
+        # A versão nova vai também para o item e para a versão enviada do
         # histórico (sem criar outra), gravada ANTES do push: se o processo
         # morrer depois do push, o GitHub e a Biblioteca já têm o mesmo texto.
-        item.corpo = corpo
-        ultima = (PromptLibraryVersion.query.filter_by(law_firm_id=item.law_firm_id, item_id=item.id)
-                  .order_by(PromptLibraryVersion.versao.desc()).first())
-        if ultima is not None:
-            ultima.corpo = corpo
+        # UPDATE condicionado à versão: se outra edição foi salva no meio, nada
+        # é sobrescrito e o envio fica para ela.
+        alterados = (PromptLibraryItem.query
+                     .filter(PromptLibraryItem.id == item_id, PromptLibraryItem.versao == versao_enviada)
+                     .update({'corpo': corpo}, synchronize_session=False))
+        if alterados != 1:
+            db.session.rollback()
+            return _pendente(link, 'nova edição salva durante o envio')
+        (PromptLibraryVersion.query
+         .filter_by(law_firm_id=law_firm_id, item_id=item_id, versao=versao_enviada)
+         .update({'corpo': corpo}, synchronize_session=False))
         db.session.commit()
+        db.session.expire(item)
     skill_md = None
     if descricao_mudou or corpo != corpo_head:
         if descricao_mudou:
-            nome, descricao = meta.get('name') or link.pasta, item.descricao or ''
+            nome, descricao = meta.get('name') or link.pasta, descricao_item or ''
         else:
             nome, descricao = meta.get('name'), meta.get('description')
         skill_md = fmt.montar_skill_md(bruto, meta, nome, descricao, corpo)
@@ -629,10 +678,9 @@ def _tentar_envio(repo, cfg: Config, item, link, autor: tuple[str, str]) -> str:
 
     link.arquivos_json = json.dumps(repo.arquivos(sha, base), sort_keys=True)
     link.commit_sha = sha
-    link.versao_publicada = item.versao
     if skill_md is not None:
         link.frontmatter_bruto = fmt.separar_skill_md(skill_md)[0]
-    return _gravar_estado(link, 'ok', None)
+    return _concluir(link, item_id, versao_enviada)
 
 
 def _enviar_travado(item, link, user, cfg: Config, timeout: int) -> str:

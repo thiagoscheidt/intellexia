@@ -535,6 +535,85 @@ def test_enviar(tmp, firm, us):
         check('reenviar sem edição: zero commits', sgs.enviar(item('fap_juris'), us['admin']) == 'ok'
               and fx.contar_commits(remoto) == n0 + 1)
 
+        # Segunda edição salva durante o envio da primeira (achou a trava ocupada):
+        # não é sobrescrita nem dada como publicada; o cron a publica depois.
+        from sqlalchemy.orm import Session
+        fap = editar('fap_juris', mais_texto('Primeira.\n'))
+        versao_1, corpo_1 = fap.versao, fap.corpo
+        corpo_2 = corpo_1 + 'Segunda.\n'
+        original_enviar = sgs.RepositorioSkills.enviar
+
+        def enviar_com_segunda_edicao(self, base, mudancas, mensagem, autor):
+            with Session(db.engine) as s2:
+                it2 = s2.get(PromptLibraryItem, fap.id)
+                it2.corpo = corpo_2
+                it2.versao = versao_1 + 1
+                s2.add(PromptLibraryVersion(item_id=it2.id, law_firm_id=it2.law_firm_id, versao=it2.versao,
+                                            titulo=it2.titulo, descricao=it2.descricao, corpo=corpo_2,
+                                            anexos_json=it2.anexos_json, editado_por_id=us['admin'].id,
+                                            created_at=svc._agora()))
+                lg2 = s2.query(PromptLibraryGithub).filter_by(law_firm_id=firm.id, pasta='fap-juris').one()
+                lg2.estado, lg2.mensagem = 'pendente', 'Envio pendente (outra sincronização em andamento)'
+                s2.commit()
+            return original_enviar(self, base, mudancas, mensagem, autor)
+
+        sgs.RepositorioSkills.enviar = enviar_com_segunda_edicao
+        try:
+            estado = sgs.enviar(fap, us['admin'])
+        finally:
+            sgs.RepositorioSkills.enviar = original_enviar
+        fap = item('fap_juris')
+        lf = ligacao('fap-juris')
+        v1 = PromptLibraryVersion.query.filter_by(item_id=fap.id, versao=versao_1).first()
+        v2 = PromptLibraryVersion.query.filter_by(item_id=fap.id, versao=versao_1 + 1).first()
+        remoto_md = (fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md') or b'').decode()
+        check('edição salva no meio do envio sobrevive no item e no histórico',
+              fap.corpo == corpo_2 and v2.corpo == corpo_2 and 'Versão 1.3.3' in v1.corpo
+              and 'Primeira.' in remoto_md and 'Segunda.' not in remoto_md, repr(fap.corpo[-60:]))
+        check('e a linha fica pendente da versão enviada', estado == 'pendente' and lf.estado == 'pendente'
+              and lf.versao_publicada == versao_1, f'{estado} {lf.estado} {lf.versao_publicada}')
+        r = sgs.enviar_pendentes()
+        remoto_md = (fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md') or b'').decode()
+        fap = item('fap_juris')
+        check('enviar_pendentes publica a edição mais nova, sem voltar a versão', r.get('enviadas') == 1
+              and 'Segunda.' in remoto_md and f'Versão 1.3.4 · {hoje}' in remoto_md
+              and ligacao('fap-juris').estado == 'ok' and ligacao('fap-juris').versao_publicada == fap.versao
+              and 'Versão 1.3.4' in fap.corpo, f'{r} {remoto_md[:200]!r}')
+
+        # Segunda edição salva antes do bump da primeira: o UPDATE condicionado
+        # não a sobrescreve e nada é enviado nesta tentativa.
+        fap = editar('fap_juris', mais_texto('Terceira.\n'))
+        versao_3 = fap.versao
+        corpo_4 = fap.corpo + 'Quarta.\n'
+        n = fx.contar_commits(remoto)
+        original_publicado = sgs._corpo_publicado
+
+        def publicado_com_segunda_edicao(*args):
+            with Session(db.engine) as s2:
+                it2 = s2.get(PromptLibraryItem, fap.id)
+                it2.corpo, it2.versao = corpo_4, versao_3 + 1
+                s2.add(PromptLibraryVersion(item_id=it2.id, law_firm_id=it2.law_firm_id, versao=it2.versao,
+                                            titulo=it2.titulo, descricao=it2.descricao, corpo=corpo_4,
+                                            anexos_json=it2.anexos_json, editado_por_id=us['admin'].id,
+                                            created_at=svc._agora()))
+                s2.commit()
+            return original_publicado(*args)
+
+        sgs._corpo_publicado = publicado_com_segunda_edicao
+        try:
+            estado = sgs.enviar(fap, us['admin'])
+        finally:
+            sgs._corpo_publicado = original_publicado
+        fap = item('fap_juris')
+        v3 = PromptLibraryVersion.query.filter_by(item_id=fap.id, versao=versao_3).first()
+        check('edição salva antes do bump não é sobrescrita', estado == 'pendente' and fap.corpo == corpo_4
+              and 'Versão 1.3.4' in v3.corpo and fx.contar_commits(remoto) == n
+              and ligacao('fap-juris').estado == 'pendente', f'{estado} {fap.corpo[-40:]!r}')
+        r = sgs.enviar_pendentes()
+        remoto_md = (fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md') or b'').decode()
+        check('e o cron publica a mais nova', r.get('enviadas') == 1 and 'Quarta.' in remoto_md
+              and f'Versão 1.3.5 · {hoje}' in remoto_md and ligacao('fap-juris').estado == 'ok', str(r))
+
         # Scripts e binários nunca são reescritos.
         estado = sgs.enviar(editar('organizacao_da_inicial', mais_texto('Mais.\n')), us['admin'])
         oi = f'{fx.RAIZ}/organizacao-da-inicial'
@@ -542,7 +621,7 @@ def test_enviar(tmp, firm, us):
         check('script intocado e com modo 100755', estado == 'ok'
               and fx.ler_remoto(remoto, f'{oi}/scripts/grifo.py') == fx.GRIFO and modo.startswith('100755'), modo)
         check('skill sem linha de versão: mensagem sem v', ultima_msg() ==
-              'plugin 1.5.9: organizacao-da-inicial (Biblioteca do IntellexIA, admin 0)', ultima_msg())
+              'plugin 1.5.12: organizacao-da-inicial (Biblioteca do IntellexIA, admin 0)', ultima_msg())
 
         def mexe_criacao(it):
             it.corpo = it.corpo + 'Mais.\n'
