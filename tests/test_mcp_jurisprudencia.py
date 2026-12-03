@@ -187,6 +187,22 @@ def test_detalhe_e_panorama():
     check('favoráveis mais recentes, sem desfavorável',
           [i['resultado'] for i in p['favoraveis_mais_recentes']] == ['Favorável', 'Parcialmente favorável'])
 
+    # Acórdão favorável no todo que perdeu a tese filtrada (Concórdia Logística,
+    # no placar de restabelecimento): não é exemplo de vitória daquela tese.
+    acordao.resultado_por_tese_json = [{'tese': 'ACIDENTE DE TRAJETO', 'resultado': 'desfavoravel'},
+                                       {'tese': 'PRORROGAÇÃO DE BENEFÍCIO', 'resultado': 'favoravel'}]
+    acordao.tipo_julgamento = 'merito'
+    db.session.commit()
+    p = jurisprudence_overview_handler(1, APP_URL, teses_originais=['acidente de trajeto'])
+    check('favoráveis pela tese do recorte, não pela decisão inteira',
+          acordao.id not in [i['id'] for i in p['favoraveis_mais_recentes']], p['favoraveis_mais_recentes'])
+    p = jurisprudence_overview_handler(1, APP_URL, teses_originais=['prorrogação de benefício'])
+    check('a mesma decisão entra na tese que ganhou',
+          acordao.id in [i['id'] for i in p['favoraveis_mais_recentes']], p['favoraveis_mais_recentes'])
+    acordao.resultado_por_tese_json = None
+    acordao.tipo_julgamento = None
+    db.session.commit()
+
 
 def test_valores_parecidas_exportacao():
     print('\n4. valores de filtro, parecidas e exportação')

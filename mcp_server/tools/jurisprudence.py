@@ -362,7 +362,11 @@ def jurisprudence_overview_handler(law_firm_id: int, app_public_url: str | None 
                             'resultado_do_acordao': rotulo.get(acordao.resultado or ''),
                             'citacao': norm.citacao(acordao), 'url': _url_decisao(app_public_url, acordao.id)})
 
-    a_favor = sorted((d for d in decisoes if d.resultado in (norm.RESULTADO_FAVORAVEL, norm.RESULTADO_PARCIAL)),
+    # Pelo resultado que a decisão conta no placar (o da tese do recorte), não o
+    # da decisão inteira: o acórdão que perdeu a tese filtrada e ganhou outra não
+    # é exemplo de vitória dela.
+    a_favor = sorted((d for d in decisoes
+                      if no_placar.get(d.id) in (norm.RESULTADO_FAVORAVEL, norm.RESULTADO_PARCIAL)),
                      key=lambda d: (d.data_julgamento or date.min, norm.TIPO_ORDEM.get(d.tipo_documento, 0), d.id),
                      reverse=True)[:8]
     return {
@@ -389,7 +393,8 @@ def jurisprudence_overview_handler(law_firm_id: int, app_public_url: str | None 
                        'tese em cada decisão, não o da decisão inteira; decisão que ainda não tem resultado por '
                        'tese entra pelo resultado da decisão (placar.pela_decisao) e a que não julgou a tese '
                        'fica fora (placar.tese_nao_julgada). Tese do catálogo só conta decisões cuja tese já '
-                       'foi ligada ao catálogo na correspondência de teses.'),
+                       'foi ligada ao catálogo na correspondência de teses. favoraveis_mais_recentes segue a mesma '
+                       'conta: com tese no filtro, é favorável naquela tese.'),
     }
 
 
