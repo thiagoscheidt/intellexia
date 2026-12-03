@@ -134,7 +134,7 @@ Também funciona ao contrário. Quando um pedido der certo numa conversa, diga a
 As skills do escritório ficam sincronizadas com o repositório do escritório no GitHub, que é o que entrega a skill ao :claude: Claude de todo mundo da organização, sem instalar nada. A sincronização vai **nos dois sentidos**:
 
 - **Do GitHub para a biblioteca** (a cada poucos minutos): o que for editado lá aparece aqui como versão nova, com os arquivos de apoio. Scripts e modelos (`.py`, `.docx`) vêm junto, mas **só para ver ou baixar**: o código só se muda pelo GitHub, porque o texto da skill chama funções do script e um texto novo com script velho quebraria a skill.
-- **Da biblioteca para o GitHub**: salvar uma skill sincronizada publica a nova versão no Claude do escritório em minutos, só depois da aprovação de um administrador. Só o texto e os anexos de texto vão; nada mais da pasta é tocado.
+- **Da biblioteca para o GitHub**: quando um **administrador** salva uma skill sincronizada, a nova versão vai direto para o Claude do escritório. Quando outro usuário salva, a edição vira um **pedido**, que só é publicado depois que um administrador aprova. Só o texto e os anexos de texto vão; nada mais da pasta é tocado.
 
 **Como reconhecer.** A skill sincronizada leva o selo **No Claude do escritório · GitHub**, com o estado da última sincronização e um link para a pasta no GitHub. O comando dela não pode ser trocado, e ela não vira comando do conector, porque o Claude já a recebe pela organização. Os arquivos que só o GitHub altera aparecem na lista com o selo **alterado só pelo GitHub**.
 
@@ -146,7 +146,7 @@ As skills do escritório ficam sincronizadas com o repositório do escritório n
 
 **Sincronizar agora.** Administradores têm o botão :btn-outline-primary[Sincronizar agora], que traz do GitHub na hora. O envio de pendências fica por conta da rotina automática.
 
-**Retirar do Claude.** :btn-outline-danger[Despublicar], tornar a skill pessoal ou arquivá-la **apaga a pasta no GitHub** e a skill some do Claude de todos. A tela pede confirmação e lista os arquivos "só no GitHub" que vão junto.
+**Retirar do Claude.** Só **administradores**, e só no ambiente que publica (produção). :btn-outline-danger[Despublicar], tornar a skill pessoal ou arquivá-la **apaga a pasta no GitHub** e a skill some do Claude de todos. A tela pede confirmação e lista os arquivos "só no GitHub" que vão junto.
 
 > [!ALERTA] CPF ou CNPJ válido no texto ou nos anexos **bloqueia o envio** ao GitHub (a skill continua salva aqui). Tire o dado do cliente e salve de novo.
 

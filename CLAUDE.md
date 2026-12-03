@@ -379,17 +379,25 @@ fonte única da tela e do MCP.
   só texto** (`SKILL.md` + anexos de texto): o texto chama funções do script, e
   texto novo com script velho é skill quebrada. Script e `.docx` são servidos da
   cópia no `commit_sha` da skill (`git show`), nunca do disco; tabela
-  `prompt_library_github` (`database/add_prompt_library_github_table.py`).
+  `prompt_library_github` (`database/add_prompt_library_github_table.py` — **rodar
+  antes de reiniciar o app no deploy**: o modelo lê `github_commit_sha` e `nota`
+  das versões em toda consulta ao histórico).
   Ida e volta sem edição = zero commits (frontmatter e corpo voltam byte a byte);
   `plugin.json` sobe a versão a cada envio; conflito (mudou nos dois lados) vale
   o GitHub e a edição fica no histórico. **Aprovação**: skill que chega ao Claude
   de todos passa por admin (pedido → `pedido_estado`; chip "Skills" na header);
   CPF/CNPJ válido bloqueia o envio; item sincronizado sai do `prompts/list` do
   conector (senão a skill apareceria duas vezes). Uma rodada = `trava` (`flock`,
-  reentrante na thread) + `trazer` + `enviar_pendentes`
-  (`skills_github_service.rodada_completa`); a tela ("Sincronizar agora") só traz.
-  Cron em produção, a cada 5 minutos (o crontab é mantido à parte):
-  `*/5 * * * * cd /sites/intellexia && flock -n /tmp/intellexia_skills_github.lock uv run python scripts/sincronizar_skills_github.py >> /var/log/intellexia/sincronizar_skills_github.log 2>&1`
+  reentrante na thread, em `SKILLS_GIT_DIR/.skills_github.lock` — por instalação)
+  + `trazer` + `enviar_pendentes` (`skills_github_service.rodada_completa`); a
+  tela ("Sincronizar agora") só traz. O trazer **não arquiva nada** se a pasta
+  das skills não existir no GitHub ou se mais da metade das skills sumir numa
+  rodada (erro no controle; arquivar à mão se foi de propósito). Envio feito
+  na tela tem prazo total de ~20 s (`PRAZO_TELA`); passou, fica pendente para
+  o cron. Cron a cada 5 minutos, com `cd` na pasta da instalação (o crontab é
+  mantido à parte; produção como exemplo — **sem `flock` de fora em `/tmp`**:
+  produção e homologação dividem o servidor, e a trava interna já é por instalação):
+  `*/5 * * * * cd /sites/intellexia && uv run python scripts/sincronizar_skills_github.py >> /var/log/intellexia/sincronizar_skills_github.log 2>&1`
   (`--so-trazer` não reenvia; saída 0 ok ou trava ocupada, 1 sem configuração,
   3 rodada com erros). Testes: `tests/test_skills_github.py` (remoto git local,
   sem rede).
@@ -1437,6 +1445,7 @@ SKILLS_GIT_BRANCH=main
 SKILLS_GIT_PATH=plugins/intellexia/skills
 SKILLS_GIT_LAW_FIRM_ID=1
 SKILLS_GIT_ENVIAR=false                 # só produção liga (true); hml/dev apenas trazem
+SKILLS_GIT_DIR=instance/skills_github   # cópia local do repositório (relativa ou absoluta); a trava fica dentro
 
 # INLABS / Diário Oficial da União (opcional — em branco desativa a captura)
 INLABS_EMAIL=...
