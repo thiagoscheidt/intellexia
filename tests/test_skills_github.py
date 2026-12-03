@@ -6,6 +6,8 @@ Skills do escritório sincronizadas com o GitHub: formato, git, sincronização.
 """
 
 import io
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -139,12 +141,264 @@ def test_git_robustez(tmp):
     check('publickey é SemAcesso', c('git@github.com: Permission denied (publickey).') is gc.SemAcesso)
 
 
+# ── seção 4: trazer do GitHub (banco) ───────────────────────────────────────
+
+CNPJ_TESTE = '00000000002233'
+EMAIL_DANIELLA = 'daniella@advrodriguez.com.br'
+_VARS = ('SKILLS_GIT_REMOTE', 'SKILLS_GIT_LAW_FIRM_ID', 'SKILLS_GIT_DIR', 'SKILLS_GIT_ENVIAR',
+         'SKILLS_GIT_BRANCH', 'SKILLS_GIT_PATH')
+
+
+def _cleanup_db():
+    from app.models import (
+        db, LawFirm, PromptLibraryFavorite, PromptLibraryGithub, PromptLibraryGithubControle,
+        PromptLibraryItem, PromptLibraryVersion, User, UserMcpCall, UserPageVisit,
+    )
+    db.session.rollback()
+    firm = LawFirm.query.filter_by(cnpj=CNPJ_TESTE).first()
+    if not firm:
+        return
+    PromptLibraryGithub.query.filter_by(law_firm_id=firm.id).delete()
+    PromptLibraryGithubControle.query.filter_by(law_firm_id=firm.id).delete()
+    PromptLibraryVersion.query.filter_by(law_firm_id=firm.id).delete()
+    PromptLibraryFavorite.query.filter_by(law_firm_id=firm.id).delete()
+    PromptLibraryItem.query.filter_by(law_firm_id=firm.id).delete()
+    for u in User.query.filter_by(law_firm_id=firm.id).all():
+        UserPageVisit.query.filter_by(user_id=u.id).delete()
+        UserMcpCall.query.filter_by(user_id=u.id).delete()
+        db.session.delete(u)
+    db.session.delete(firm)
+    db.session.commit()
+
+
+def _setup_db():
+    from app.models import db, LawFirm, User
+    _cleanup_db()
+    firm = LawFirm(name='Escritório Teste Skills GitHub', cnpj=CNPJ_TESTE)
+    db.session.add(firm)
+    db.session.flush()
+    us = {}
+    for papel in ('admin', 'lawyer', 'lawyer2'):
+        u = User(law_firm_id=firm.id, name=f'{papel} 0', role='lawyer' if papel == 'lawyer2' else papel,
+                 is_active=True, email=f'{papel}0__test_skills_github@example.com')
+        u.set_password('x')
+        db.session.add(u)
+        us[papel] = u
+    d = User(law_firm_id=firm.id, name='Daniella', role='admin', is_active=True, email=EMAIL_DANIELLA)
+    d.set_password('x')
+    db.session.add(d)
+    us['daniella'] = d
+    db.session.commit()
+    return firm, us
+
+
+def _ambiente(remoto, firm_id, pasta_local):
+    anterior = {k: os.environ.get(k) for k in _VARS}
+    for k in _VARS:
+        os.environ.pop(k, None)
+    os.environ.update({'SKILLS_GIT_REMOTE': str(remoto), 'SKILLS_GIT_LAW_FIRM_ID': str(firm_id),
+                       'SKILLS_GIT_DIR': str(pasta_local), 'SKILLS_GIT_ENVIAR': 'false'})
+    return anterior
+
+
+def _restaurar_ambiente(anterior):
+    for k, v in anterior.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def test_trazer(tmp, firm, us):
+    print('\n== Trazer do GitHub para a Biblioteca ==')
+    from app.models import db, PromptLibraryGithub, PromptLibraryItem, PromptLibraryVersion
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def ligacao(pasta):
+        return PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, pasta=pasta).first()
+
+    def n_versoes():
+        return PromptLibraryVersion.query.filter_by(law_firm_id=firm.id).count()
+
+    # anexos com caminho relativo só para skill sincronizada
+    check('anexo comum continua com basename', svc._limpar_anexos([{'nome': 'a/b.md', 'conteudo': 'x'}])[0]['nome'] == 'b.md')
+    check('anexo sincronizado mantém o caminho',
+          svc._limpar_anexos([{'nome': 'teses/b.md', 'conteudo': 'x'}], manter_caminho=True)[0]['nome'] == 'teses/b.md')
+    check('caminho com .. é recusado',
+          _levanta(svc.ErroBiblioteca, svc._limpar_anexos, [{'nome': '../b.md', 'conteudo': 'x'}], True))
+    check('caminho absoluto é recusado',
+          _levanta(svc.ErroBiblioteca, svc._limpar_anexos, [{'nome': '/etc/b.md', 'conteudo': 'x'}], True))
+
+    (tmp / 'r4').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r4')
+    anterior = _ambiente(remoto, firm.id, tmp / 'local4')
+    try:
+        os.environ.pop('SKILLS_GIT_REMOTE')
+        check('sem remoto, recurso desligado', sgs.configuracao() is None and not sgs.ativo_para(firm.id))
+        os.environ['SKILLS_GIT_REMOTE'] = str(remoto)
+        cfg = sgs.configuracao()
+        check('configuração lida do ambiente', cfg is not None and cfg.law_firm_id == firm.id
+              and cfg.branch == 'main' and cfg.pasta == fx.RAIZ and cfg.enviar is False
+              and cfg.local == tmp / 'local4' / str(firm.id), str(cfg))
+        check('ativo para o escritório configurado', sgs.ativo_para(firm.id) and not sgs.ativo_para(firm.id + 1))
+
+        r = sgs.trazer()
+        check('1ª rodada cria 3 itens', r['novas'] == 3 and not r['erros'], str(r))
+        fap = item('fap_juris')
+        corpo_fap = fx.SKILL_FAP_JURIS.split('---\n', 2)[2]
+        check('corpo byte a byte', fap is not None and fap.corpo == corpo_fap, repr(fap.corpo if fap else None))
+        check('descrição sem as aspas', fap.descricao == 'Busca jurisprudência: FAP', repr(fap.descricao))
+        check('skill do escritório sem dono', fap.owner_id is None and fap.visibilidade == 'escritorio'
+              and fap.tipo == 'skill' and fap.area == 'geral')
+        check('título do primeiro #', fap.titulo == 'FAP Juris', fap.titulo)
+        oi = item('organizacao_da_inicial')
+        nomes_oi = [a['nome'] for a in svc.anexos(oi)]
+        check('anexo em subpasta com caminho', nomes_oi == ['teses/trajeto.md'], str(nomes_oi))
+        cr = item('criacao')
+        nomes_cr = [a['nome'] for a in svc.anexos(cr)]
+        check('anexo sem extensão entra; binários não', nomes_cr == ['Modelo'], str(nomes_cr))
+        lfap = ligacao('fap-juris')
+        check('linha ligada', lfap is not None and lfap.item_id == fap.id and lfap.estado == 'ok'
+              and lfap.commit_sha == r['head'] and lfap.versao_publicada == 1 and lfap.frontmatter_bruto
+              and 'scripts/grifo.py' in json.loads(ligacao('organizacao-da-inicial').arquivos_json))
+        v1 = PromptLibraryVersion.query.filter_by(item_id=fap.id, versao=1).first()
+        check('versão 1 com o commit e o autor', v1 is not None and v1.github_commit_sha == r['head']
+              and v1.editado_por_id == us['daniella'].id and v1.nota == 'GitHub: Daniella')
+        check('ids sincronizados', sgs.ids_sincronizados(firm.id) == {fap.id, oi.id, cr.id})
+        check('link(item)', sgs.link(fap).pasta == 'fap-juris' and sgs.link(svc.criar(us['admin'], {
+            'titulo': 'Solto', 'corpo': 'x'})) is None)
+
+        n = n_versoes()
+        r = sgs.trazer()
+        check('2ª rodada sem mudança: nada novo', r['novas'] == r['atualizadas'] == r['arquivadas'] == 0
+              and n_versoes() == n, str(r))
+
+        sha = fx.commit_externo(remoto, {f'{fx.RAIZ}/organizacao-da-inicial/scripts/grifo.py': b'print("novo")\n'},
+                                'grifo novo')
+        r = sgs.trazer()
+        oi = item('organizacao_da_inicial')
+        ult = PromptLibraryVersion.query.filter_by(item_id=oi.id).order_by(PromptLibraryVersion.versao.desc()).first()
+        check('mudança só no script vira versão', r['atualizadas'] == 1 and oi.versao == 2, str(r))
+        check('versão com nota, autor e commit', ult.nota == 'GitHub: Daniella'
+              and ult.editado_por_id == us['daniella'].id and ult.github_commit_sha == sha,
+              f'{ult.nota} {ult.editado_por_id} {ult.github_commit_sha}')
+        check('linha alinhada ao commit', ligacao('organizacao-da-inicial').commit_sha == sha
+              and ligacao('organizacao-da-inicial').versao_publicada == 2)
+
+        cr_id = item('criacao').id
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/criacao/{c}': None
+                                   for c in ('SKILL.md', 'assets/modelo.docx', 'Modelo', 'Planilha')}, 'some criacao')
+        r = sgs.trazer()
+        db.session.expire_all()
+        cr = db.session.get(PromptLibraryItem, cr_id)
+        check('pasta apagada arquiva o item', r['arquivadas'] == 1 and cr.arquivado_em is not None, str(r))
+        check('linha apagada', ligacao('criacao') is None and item('criacao') is None)
+
+        pessoal = svc.criar(us['lawyer'], {'titulo': 'Nova skill', 'corpo': 'meu', 'comando': 'nova_skill'})
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/nova-skill/SKILL.md':
+                                   b'---\nname: nova-skill\ndescription: Nova\n---\n\n# Nova\n'}, 'nova')
+        r = sgs.trazer()
+        check('comando de item pessoal: não cria nem liga', r['novas'] == 0 and ligacao('nova-skill') is None
+              and PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug='nova_skill').count() == 1, str(r))
+        check('erro cita o comando', 'nova_skill' in str(r['erros']), str(r['erros']))
+        n = n_versoes()
+        r = sgs.trazer()
+        check('pasta recusada é tentada de novo na rodada seguinte', 'nova_skill' in str(r['erros']), str(r))
+        check('rodada completa sem mudança não cria versão', n_versoes() == n and r['atualizadas'] == 0)
+        from app.models import PromptLibraryGithubControle
+        check('recusa guardada no controle', 'nova_skill' in (db.session.get(
+            PromptLibraryGithubControle, firm.id).mensagem or ''))
+        db.session.expire_all()
+        check('item pessoal intocado', db.session.get(PromptLibraryItem, pessoal.id).corpo == 'meu')
+
+        adotada = svc.criar(us['lawyer'], {'titulo': 'Adotada', 'corpo': 'Texto antigo', 'tipo': 'skill',
+                                          'visibilidade': 'escritorio', 'comando': 'adotada'})
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/adotada/SKILL.md':
+                                   b'---\nname: adotada\ndescription: Adota\n---\n\n# Adotada\n\nTexto novo\n'},
+                          'adotada')
+        r = sgs.trazer()
+        ad = item('adotada')
+        la = ligacao('adotada')
+        check('skill do escritório com o comando é adotada', ad.id == adotada.id and ad.versao == 2
+              and 'Texto novo' in ad.corpo and la is not None and la.item_id == ad.id, str(r))
+        check('adotada fica sem dono', ad.owner_id is None)
+
+        corpo_novo = fx.SKILL_FAP_JURIS.replace('Texto.', 'Texto revisto.')
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/quebrada/SKILL.md': b'# sem frontmatter',
+                                   f'{fx.RAIZ}/fap-juris/SKILL.md': corpo_novo.encode()}, 'quebrada')
+        r = sgs.trazer()
+        erros = [e for e in r['erros'] if 'nova_skill' not in e]
+        check('só a pasta quebrada em erro', len(erros) == 1 and 'quebrada' in erros[0], str(r['erros']))
+        check('mudança simultânea em outra pasta aplicada', 'Texto revisto.' in item('fap_juris').corpo
+              and item('fap_juris').versao == 2 and item('quebrada') is None)
+
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/organizacao-da-inicial/SKILL.md': b'sem frontmatter'}, 'quebra oi')
+        r = sgs.trazer()
+        lo = ligacao('organizacao-da-inicial')
+        check('pasta ligada quebrada fica em erro sem mexer no item', lo.estado == 'erro' and lo.mensagem
+              and item('organizacao_da_inicial').versao == 2, f'{lo.estado} {lo.mensagem}')
+        r = sgs.trazer()
+        check('linha em erro faz a rodada seguir mesmo com o head igual',
+              any('organizacao-da-inicial' in e for e in r['erros']), str(r))
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/organizacao-da-inicial/SKILL.md':
+                                   b"---\nname: organizacao-da-inicial\ndescription: Organiza a inicial\n---\n\n# Organizacao\n"},
+                          'conserta oi')
+        r = sgs.trazer()
+        lo = ligacao('organizacao-da-inicial')
+        check('pasta consertada volta a ok', lo.estado == 'ok' and not lo.mensagem
+              and item('organizacao_da_inicial').versao == 2, f'{lo.estado} {lo.mensagem} {r}')
+
+        # Eco do próprio envio: arquivos_json desatualizado, conteúdo igual → só alinha.
+        lf = ligacao('fap-juris')
+        lf.arquivos_json = json.dumps({'SKILL.md': '0' * 40})
+        db.session.commit()
+        n = n_versoes()
+        sgs.trazer()
+        lf = ligacao('fap-juris')
+        check('eco sem versão nova', n_versoes() == n and lf.estado == 'ok'
+              and json.loads(lf.arquivos_json).get('SKILL.md') != '0' * 40)
+
+        # Edição pendente + mudança no GitHub → conflito; pedido aguardando → superado.
+        fap = item('fap_juris')
+        fap.corpo = fap.corpo + '\nEdição local\n'
+        fap.versao += 1
+        svc._gravar_versao(fap, us['admin'].id)
+        lf = ligacao('fap-juris')
+        lf.estado, lf.pedido_estado = 'pendente', 'aguardando'
+        db.session.commit()
+        versao_local = fap.versao
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/fap-juris/SKILL.md': corpo_novo.replace('revisto', 'de novo').encode()},
+                          'de novo')
+        sgs.trazer()
+        lf = ligacao('fap-juris')
+        fap = item('fap_juris')
+        check('pendente + GitHub mudou = conflito', lf.estado == 'conflito'
+              and f'versão {versao_local} do histórico' in (lf.mensagem or ''), f'{lf.estado} {lf.mensagem}')
+        check('vale a do GitHub', 'Texto de novo.' in fap.corpo and 'Edição local' not in fap.corpo
+              and fap.versao == versao_local + 1)
+        check('pedido aguardando vira superado', lf.pedido_estado == 'superado')
+    finally:
+        _restaurar_ambiente(anterior)
+
+
 def main():
     test_formato()
     tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
     try:
         test_git_client(tmp)
         test_git_robustez(tmp)
+        from main import app
+        with app.app_context():
+            try:
+                firm, us = _setup_db()
+                test_trazer(tmp, firm, us)
+            finally:
+                _cleanup_db()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if _falhas:

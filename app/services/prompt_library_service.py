@@ -187,11 +187,20 @@ def anexos(item) -> list[dict]:
     return [a for a in lista if isinstance(a, dict) and a.get('nome')]
 
 
-def _limpar_anexos(brutos) -> list[dict]:
+def _limpar_anexos(brutos, manter_caminho: bool = False) -> list[dict]:
+    """Anexos validados. ``manter_caminho`` (skill sincronizada com o GitHub)
+    guarda o caminho relativo (``teses/trajeto.md``); o resto fica com o basename."""
     limpos: list[dict] = []
     total = 0
     for a in brutos or []:
-        nome = os.path.basename(str((a or {}).get('nome') or '').replace('\\', '/')).strip()[:200]
+        bruto = str((a or {}).get('nome') or '').replace('\\', '/')
+        if manter_caminho:
+            # Sem cortar: o nome é o caminho do arquivo no repositório.
+            nome = bruto.strip()
+            if nome.startswith('/') or '..' in nome.split('/') or len(nome) > 200:
+                raise ErroBiblioteca(f'Nome de anexo inválido: "{nome}".')
+        else:
+            nome = os.path.basename(bruto).strip()[:200]
         conteudo = str((a or {}).get('conteudo') or '')
         if not nome and not conteudo.strip():
             continue
@@ -271,7 +280,7 @@ def item_por_comando(user: User, nome: str):
 
 # ── gravação ─────────────────────────────────────────────────────────────────
 
-def _validar(dados: dict, atual=None) -> dict:
+def _validar(dados: dict, atual=None, manter_caminho: bool = False) -> dict:
     def texto(chave, padrao=''):
         valor = dados.get(chave, getattr(atual, chave, padrao) if atual else padrao)
         return str(valor if valor is not None else '').strip()
@@ -302,7 +311,7 @@ def _validar(dados: dict, atual=None) -> dict:
     if isinstance(usa, str):
         usa = usa.strip().lower() in ('1', 'true', 'on', 'sim')
     if 'anexos' in dados:
-        lista_anexos = _limpar_anexos(dados.get('anexos'))
+        lista_anexos = _limpar_anexos(dados.get('anexos'), manter_caminho)
     else:
         lista_anexos = anexos(atual) if atual else []
     if 'ferramentas_ignoradas' in dados:
@@ -337,10 +346,12 @@ def _anexos_json(lista: list[dict]) -> str | None:
     return json.dumps(lista, ensure_ascii=False) if lista else None
 
 
-def _gravar_versao(item, user_id: int | None) -> None:
+def _gravar_versao(item, user_id: int | None, github_commit_sha: str | None = None,
+                   nota: str | None = None) -> None:
     db.session.add(PromptLibraryVersion(
         item_id=item.id, law_firm_id=item.law_firm_id, versao=item.versao, titulo=item.titulo,
         descricao=item.descricao, corpo=item.corpo, anexos_json=item.anexos_json,
+        github_commit_sha=github_commit_sha, nota=(nota or None) and nota[:200],
         editado_por_id=user_id, created_at=_agora()))
 
 
@@ -423,13 +434,18 @@ def recomendar(item, user: User, valor: bool):
 
 def arquivar(item, user: User):
     _exigir_edicao(item, user)
+    _arquivar_sem_permissao(item)
+    db.session.commit()
+    return item
+
+
+def _arquivar_sem_permissao(item) -> None:
+    """Arquiva sem conferir quem pede e sem ``commit`` (a pasta sumiu do GitHub, por exemplo)."""
     item.arquivado_em = _agora()
     item.recomendado = False
     # Libera o nome do comando para outro item (o slug é único no escritório).
     item.slug = f'{item.slug}__arquivado_{item.id}'[:80]
     db.session.query(PromptLibraryFavorite).filter_by(item_id=item.id).delete()
-    db.session.commit()
-    return item
 
 
 def duplicar(item, user: User) -> PromptLibraryItem:
