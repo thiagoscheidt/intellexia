@@ -245,25 +245,38 @@ def _pasta_nova(repo, cfg: Config, commit: str, pasta: str, arquivos: dict) -> s
     return 'novas'
 
 
+def _sem_erro_do_github(mensagem: str | None) -> str | None:
+    """A mensagem da linha sem o erro de leitura do GitHub acrescentado pelo trazer."""
+    base = (mensagem or '').split(ERRO_DO_GITHUB, 1)[0].rstrip(' —')
+    return base or None
+
+
 def _pasta_ligada(repo, cfg: Config, commit: str, pasta: str, arquivos: dict, ligacao) -> str | None:
     if arquivos == _mapa(ligacao.arquivos_json):
         # Voltou ao estado sincronizado depois de um erro de leitura: resolvido.
-        if ligacao.estado == 'erro' and (ligacao.mensagem or '').startswith(ERRO_DO_GITHUB):
-            ligacao.estado, ligacao.mensagem = 'ok', None
+        if ERRO_DO_GITHUB in (ligacao.mensagem or ''):
+            ligacao.mensagem = _sem_erro_do_github(ligacao.mensagem)
+            if ligacao.estado == 'erro' and not ligacao.mensagem:
+                ligacao.estado = 'ok'
         return None
     dados = _ler_pasta(repo, cfg, commit, pasta, arquivos)
     autor = repo.ultimo_autor(commit, f'{cfg.pasta}/{pasta}')
     item = db.session.get(PromptLibraryItem, ligacao.item_id)
     versao_antes = item.versao
     estado_antes = ligacao.estado
+    # Edição salva na Biblioteca e ainda não publicada (envio pendente, bloqueado,
+    # desligado neste ambiente ou pedido aguardando aprovação).
+    tinha_local = (item.versao or 0) > (ligacao.versao_publicada or 0)
     gravou = _aplicar_do_github(item, dados, ligacao, commit, autor, f'GitHub: {autor[0]}')
     if gravou and ligacao.pedido_estado == 'aguardando':
         ligacao.pedido_estado = 'superado'
-    if estado_antes == 'pendente' and gravou:
+    if gravou and (estado_antes == 'pendente' or tinha_local):
         # Vale a do GitHub (já está no Claude de todos); a edição fica no histórico.
         ligacao.estado = 'conflito'
         ligacao.mensagem = MENSAGEM_CONFLITO.format(versao=versao_antes)
-    elif estado_antes != 'conflito':
+    elif estado_antes == 'conflito':
+        ligacao.mensagem = _sem_erro_do_github(ligacao.mensagem)
+    else:
         ligacao.estado, ligacao.mensagem = 'ok', None
     return 'atualizadas' if gravou else None
 
@@ -281,8 +294,16 @@ def _marcar_erro(law_firm_id: int, pasta: str, motivo: str) -> None:
     ligacao = PromptLibraryGithub.query.filter_by(law_firm_id=law_firm_id, pasta=pasta).first()
     if ligacao is None:
         return
-    ligacao.estado = 'erro'
-    ligacao.mensagem = (ERRO_DO_GITHUB + motivo)[:500]
+    # Só a linha em dia vira 'erro'. Envio pendente, conflito, desligado ou erro
+    # de envio mantêm o estado (o cron ainda precisa vê-lo) e a mensagem anterior,
+    # com o erro do GitHub acrescentado.
+    if ligacao.estado == 'ok':
+        ligacao.estado = 'erro'
+    erro = ERRO_DO_GITHUB + motivo
+    base = _sem_erro_do_github(ligacao.mensagem)
+    if base:
+        base = base[:max(0, 500 - len(erro) - 3)]
+    ligacao.mensagem = (f'{base} — {erro}' if base else erro)[:500]
     db.session.commit()
 
 

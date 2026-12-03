@@ -382,6 +382,61 @@ def test_trazer(tmp, firm, us):
         check('vale a do GitHub', 'Texto de novo.' in fap.corpo and 'Edição local' not in fap.corpo
               and fap.versao == versao_local + 1)
         check('pedido aguardando vira superado', lf.pedido_estado == 'superado')
+
+        # Edição local não publicada em qualquer estado: mudança no GitHub avisa (nunca some calada).
+        def skill_md(nome, texto):
+            return f'---\nname: {nome}\ndescription: {nome}\n---\n\n# {nome}\n\n{texto}\n'.encode()
+
+        locais = ('local-a', 'local-b', 'local-c', 'local-d')
+        novas = {f'{fx.RAIZ}/{p}/SKILL.md': skill_md(p, 'Original') for p in locais}
+        novas[f'{fx.RAIZ}/local-c/scripts/s.py'] = b'print(1)\n'
+        fx.commit_externo(remoto, novas, 'locais')
+        r = sgs.trazer()
+        check('pastas locais criadas', r['novas'] == 4, str(r))
+
+        def editar_local(pasta, estado, mensagem=None):
+            it = item(fmt.pasta_para_slug(pasta))
+            it.corpo = it.corpo + 'Edição local\n'
+            it.versao += 1
+            svc._gravar_versao(it, us['admin'].id)
+            lg = ligacao(pasta)
+            lg.estado, lg.mensagem = estado, mensagem
+            db.session.commit()
+            return it.id, it.versao
+
+        def conferir_conflito(nome, pasta, item_id, versao_local, texto_github):
+            lg = ligacao(pasta)
+            it = item(fmt.pasta_para_slug(pasta))
+            guardada = PromptLibraryVersion.query.filter_by(item_id=item_id, versao=versao_local).first()
+            check(nome, lg.estado == 'conflito' and f'versão {versao_local} do histórico' in (lg.mensagem or '')
+                  and 'Edição local' not in it.corpo and texto_github in it.corpo
+                  and guardada is not None and 'Edição local' in guardada.corpo,
+                  f'{lg.estado} {lg.mensagem}')
+
+        ida, va = editar_local('local-a', 'erro', 'CPF/CNPJ no texto: não enviado ao GitHub')
+        idb, vb = editar_local('local-b', 'desligado')
+        idc, vc = editar_local('local-c', 'ok')
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/local-a/SKILL.md': skill_md('local-a', 'Do GitHub'),
+                                   f'{fx.RAIZ}/local-b/SKILL.md': skill_md('local-b', 'Do GitHub'),
+                                   f'{fx.RAIZ}/local-c/scripts/s.py': b'print(2)\n'}, 'mudam')
+        sgs.trazer()
+        conferir_conflito('envio bloqueado (erro) + GitHub mudou = conflito', 'local-a', ida, va, 'Do GitHub')
+        conferir_conflito('desligado + GitHub mudou = conflito', 'local-b', idb, vb, 'Do GitHub')
+        conferir_conflito('só o script mudou com edição local = conflito', 'local-c', idc, vc, 'Original')
+
+        idd, vd = editar_local('local-d', 'pendente', 'Envio pendente')
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/local-d/SKILL.md': b'quebrado sem frontmatter'}, 'quebra d')
+        r = sgs.trazer()
+        ld = ligacao('local-d')
+        check('pendente com pasta quebrada continua pendente', ld.estado == 'pendente'
+              and 'Envio pendente' in (ld.mensagem or '') and sgs.ERRO_DO_GITHUB in (ld.mensagem or '')
+              and 'Edição local' in item('local_d').corpo, f'{ld.estado} {ld.mensagem}')
+        r = sgs.trazer()
+        check('e é tentada de novo na rodada seguinte', any(e.startswith('local-d') for e in r['erros'])
+              and ligacao('local-d').estado == 'pendente', str(r))
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/local-d/SKILL.md': skill_md('local-d', 'Consertado')}, 'conserta d')
+        sgs.trazer()
+        conferir_conflito('pasta consertada com outro conteúdo = conflito', 'local-d', idd, vd, 'Consertado')
     finally:
         _restaurar_ambiente(anterior)
 
