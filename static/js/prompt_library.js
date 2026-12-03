@@ -12,7 +12,8 @@
   var vazio = document.getElementById('plbVazio');
   var busca = document.getElementById('plbBusca');
   var ordem = document.getElementById('plbOrdem');
-  var estado = { aba: cfg.abaInicial || 'meus', tipo: '', area: '', rec: '', usa: '' };
+  // pedido: "Aguardando aprovação" (Claude do escritório); vem pronto do chip da header (?filtro=aguardando).
+  var estado = { aba: cfg.abaInicial || 'meus', tipo: '', area: '', rec: '', usa: '', pedido: cfg.filtro || '' };
 
   var VAZIO = {
     meus: 'Você ainda não guardou nada. Em “+ Novo”, crie um prompt, agente ou skill — comece por aquele texto que você sempre cola no Claude.',
@@ -30,7 +31,7 @@
   function naAba(c) { return (' ' + c.dataset.abas + ' ').indexOf(' ' + estado.aba + ' ') >= 0; }
   function passaBusca(c, termos) { return termos.every(function (t) { return c._busca.indexOf(t) >= 0; }); }
   function passaFiltros(c, ignorar) {
-    return ['tipo', 'area', 'rec', 'usa'].every(function (k) {
+    return ['tipo', 'area', 'rec', 'usa', 'pedido'].every(function (k) {
       return k === ignorar || !estado[k] || c.dataset[k] === estado[k];
     });
   }
@@ -56,6 +57,8 @@
     if (rec) rec.textContent = base.filter(function (c) { return passaFiltros(c, 'rec') && c.dataset.rec === '1'; }).length;
     var usa = document.querySelector('[data-conta-usa]');
     if (usa) usa.textContent = base.filter(function (c) { return passaFiltros(c, 'usa') && c.dataset.usa === '1'; }).length;
+    var pedido = document.querySelector('[data-conta-pedido]');
+    if (pedido) pedido.textContent = base.filter(function (c) { return passaFiltros(c, 'pedido') && c.dataset.pedido === 'aguardando'; }).length;
   }
 
   function aplicar() {
@@ -84,7 +87,7 @@
     });
 
     vazio.hidden = visiveis.length > 0;
-    vazio.textContent = termos.length || estado.tipo || estado.area || estado.rec || estado.usa
+    vazio.textContent = termos.length || estado.tipo || estado.area || estado.rec || estado.usa || estado.pedido
       ? 'Nada encontrado com essa busca e esses filtros.' : (VAZIO[estado.aba] || '');
     grade.appendChild(vazio);
 

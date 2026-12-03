@@ -10,16 +10,19 @@ Configuração só pelo ambiente, lida na hora da chamada (sem ``SKILLS_GIT_REMO
 ou sem ``SKILLS_GIT_LAW_FIRM_ID`` o recurso fica desligado).
 """
 
+import difflib
 import fcntl
 import json
 import logging
 import os
 import posixpath
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from sqlalchemy import func
 
@@ -114,6 +117,12 @@ def ids_sincronizados(law_firm_id: int) -> set[int]:
                       PromptLibraryGithub.pasta.isnot(None),
                       PromptLibraryItem.arquivado_em.is_(None)))
     return {i for (i,) in linhas}
+
+
+def ligacoes_do_escritorio(law_firm_id: int) -> dict[int, PromptLibraryGithub]:
+    """Todas as linhas de sincronização do escritório (com e sem pasta), por item — uma consulta,
+    para a listagem da Biblioteca não ir ao banco card a card."""
+    return {lg.item_id: lg for lg in PromptLibraryGithub.query.filter_by(law_firm_id=law_firm_id)}
 
 
 def _usuario_por_email(law_firm_id: int, email: str | None) -> int | None:
@@ -1285,16 +1294,36 @@ def _ler_do_commit(cfg: Config, commit: str, caminho: str) -> bytes:
         raise svc.ErroBiblioteca(MENSAGEM_SEM_COPIA) from e
 
 
+def _editavel_pelo_nome(caminho: str, anexos_do_item: set[str]) -> bool:
+    """Sem ler o arquivo: o trazer já pôs como anexo todo arquivo editável da
+    pasta (texto e fora das extensões de script). Script com o nome de um anexo
+    continua só leitura."""
+    if caminho == 'SKILL.md':
+        return True
+    nome = caminho.rsplit('/', 1)[-1]
+    ponto = nome.rfind('.')
+    if ponto > 0 and nome[ponto:].lower() in fmt.EXTENSOES_SCRIPT:
+        return False
+    return caminho in anexos_do_item
+
+
 def arquivos_da_skill(item) -> list[dict]:
-    """Todos os arquivos da skill no commit sincronizado, por caminho (cópia local, sem rede)."""
+    """Todos os arquivos da skill no commit sincronizado, por caminho (cópia local, sem rede).
+
+    Tamanho pelo ``ls-tree -l`` e editável pelo nome: listar não lê nenhum
+    arquivo (o ``.docx`` de 610 KB inclusive).
+    """
     cfg, ligacao = _contexto_da_skill(item)
     base = f'{cfg.pasta}/{ligacao.pasta}'
-    lista = []
-    for caminho in sorted(_mapa(ligacao.arquivos_json)):
-        conteudo = _ler_do_commit(cfg, ligacao.commit_sha, f'{base}/{caminho}')
-        lista.append({'caminho': caminho, 'editavel': fmt.eh_editavel(caminho, conteudo),
-                      'tamanho': len(conteudo)})
-    return lista
+    try:
+        tamanhos = _repositorio(cfg).arquivos_com_tamanho(ligacao.commit_sha, base)
+    except (ErroGit, OSError) as e:
+        logger.warning('skills github: listagem de %s em %s falhou: %s', base, ligacao.commit_sha, e)
+        raise svc.ErroBiblioteca(MENSAGEM_SEM_COPIA) from e
+    anexos_do_item = {a['nome'] for a in svc.anexos(item)}
+    return [{'caminho': caminho, 'editavel': _editavel_pelo_nome(caminho, anexos_do_item),
+             'tamanho': tamanhos.get(caminho, (None, 0))[1]}
+            for caminho in sorted(_mapa(ligacao.arquivos_json))]
 
 
 def ler_arquivo(item, caminho: str) -> bytes:
@@ -1352,3 +1381,185 @@ def script_diferente(item, versao: int) -> bool:
     except (ErroGit, OSError):
         return False
     return False
+
+
+# ── tela ─────────────────────────────────────────────────────────────────────
+# O que a Biblioteca mostra de uma skill: selo, estado, pedido e ações. Com o
+# recurso desligado (ou ligado para outro escritório) tudo devolve ``None`` sem
+# ir ao banco nem ao ``git``: a tela não mostra nada do GitHub.
+
+TELA_OK = 'No Claude do escritório'
+TELA_PENDENTE = 'Enviando ao GitHub…'
+TELA_DESLIGADO = 'Publicação desligada neste ambiente'
+TELA_AGUARDANDO = 'Aguardando aprovação de um administrador'
+TELA_RECUSADO = 'Pedido recusado: {motivo}'
+TELA_SUPERADO = 'Pedido encerrado: a skill mudou no GitHub (a versão pedida ficou no histórico)'
+TELA_FALHA = 'Não enviado ao GitHub.'
+TELA_SEM_DIFERENCA = 'Sem diferença de texto em relação à versão publicada.'
+
+# git@github-skills:advrodriguez/skills-intellexia.git, ssh://…/dono/repo.git, https://github.com/dono/repo
+_REMOTO_GITHUB = re.compile(
+    r'^(?:[\w.-]+@[\w.-]+:|(?:ssh|https?|git)://(?:[^@/]+@)?[^/]+/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$')
+
+_SEM = object()
+
+
+def url_github(cfg: Config, pasta: str | None) -> str | None:
+    """Página da pasta no GitHub, derivada do remoto (o ``host`` do ssh pode ser um apelido)."""
+    m = _REMOTO_GITHUB.match(cfg.remote or '')
+    if not m or not pasta:
+        return None
+    caminho = quote(f'{cfg.branch}/{cfg.pasta}/{pasta}', safe='/')
+    return f'https://github.com/{m.group(1)}/{m.group(2)}/tree/{caminho}'
+
+
+def mensagem_do_estado(ligacao) -> str | None:
+    """A frase do estado do envio, como a tela mostra."""
+    if ligacao is None:
+        return None
+    if ligacao.pasta is None:
+        # Pedido de skill nova: só a falha da última tentativa de publicar.
+        return ligacao.mensagem if ligacao.estado == 'erro' else None
+    if ligacao.estado == 'pendente':
+        return TELA_PENDENTE
+    if ligacao.estado == 'desligado':
+        return TELA_DESLIGADO
+    if ligacao.estado in ('conflito', 'erro'):
+        return ligacao.mensagem or TELA_FALHA
+    return TELA_OK
+
+
+def mensagem_do_pedido(ligacao) -> str | None:
+    pedido = ligacao.pedido_estado if ligacao is not None else None
+    if pedido == 'aguardando':
+        return TELA_AGUARDANDO
+    if pedido == 'recusado':
+        return TELA_RECUSADO.format(motivo=ligacao.motivo_recusa or '—')
+    if pedido == 'superado':
+        return TELA_SUPERADO
+    return None
+
+
+def contexto_da_lista(law_firm_id: int) -> dict:
+    """Configuração e linhas de sincronização lidas uma vez para a listagem inteira."""
+    cfg = configuracao()
+    if cfg is None or cfg.law_firm_id != law_firm_id:
+        return {'cfg': None, 'ligacoes': {}, 'sincronizados': set()}
+    ligacoes = ligacoes_do_escritorio(law_firm_id)
+    return {'cfg': cfg, 'ligacoes': ligacoes,
+            'sincronizados': {i for i, lg in ligacoes.items() if lg.pasta is not None}}
+
+
+def resumo_para_tela(item, user, ligacao=_SEM, cfg=_SEM, com_arquivos: bool = False) -> dict | None:
+    """O bloco "Claude do escritório" do card e do editor; ``None`` quando não há o que mostrar.
+
+    Na listagem, ``ligacao`` e ``cfg`` vêm de ``contexto_da_lista`` (sem
+    consulta por card). ``com_arquivos`` lista os arquivos da pasta pelo ``git``
+    — só o editor pede.
+    """
+    if cfg is _SEM:
+        cfg = configuracao()
+    if cfg is None or item is None or item.law_firm_id != cfg.law_firm_id:
+        return None
+    if ligacao is _SEM:
+        ligacao = link(item)
+    skill_do_escritorio = (item.tipo == 'skill' and item.visibilidade == 'escritorio'
+                           and item.arquivado_em is None)
+    if ligacao is None and not skill_do_escritorio:
+        return None
+    sincronizada = skill_do_escritorio and ligacao is not None and ligacao.pasta is not None
+    eh_admin = svc._eh_admin(user) and user.law_firm_id == item.law_firm_id
+    pedido = (ligacao.pedido_estado if ligacao is not None else None) or 'nenhum'
+    arquivos, erro_arquivos = None, None
+    if com_arquivos and sincronizada:
+        try:
+            arquivos = arquivos_da_skill(item)
+        except svc.ErroBiblioteca as e:
+            arquivos, erro_arquivos = [], str(e)
+    return {
+        'sincronizada': sincronizada,
+        'estado': ligacao.estado if ligacao is not None else None,
+        'mensagem': mensagem_do_estado(ligacao),
+        'detalhe': ligacao.mensagem if ligacao is not None else None,
+        'sincronizado_em': ligacao.sincronizado_em if ligacao is not None else None,
+        'pedido_estado': pedido,
+        'mensagem_pedido': mensagem_do_pedido(ligacao),
+        'motivo_recusa': ligacao.motivo_recusa if ligacao is not None else None,
+        'versao_publicada': ligacao.versao_publicada if ligacao is not None else None,
+        'versao_atual': item.versao or 1,
+        'pasta': ligacao.pasta if ligacao is not None else None,
+        'url_github': url_github(cfg, ligacao.pasta) if sincronizada else None,
+        'arquivos': arquivos,
+        'erro_arquivos': erro_arquivos,
+        'eh_admin': eh_admin,
+        'pode_aprovar': eh_admin and pedido == 'aguardando' and cfg.enviar,
+        # Admin publica direto (só no ambiente que envia); os outros pedem.
+        'pode_publicar': (skill_do_escritorio and not sincronizada and pedido != 'aguardando'
+                          and (cfg.enviar or not eh_admin)),
+        'pode_despublicar': eh_admin and sincronizada and cfg.enviar,
+        'publicacao_ligada': cfg.enviar,
+    }
+
+
+def _textos_da_skill(descricao, corpo, anexos: list[dict]) -> dict[str, str]:
+    textos = {'SKILL.md': f'description: {descricao or ""}\n\n{corpo or ""}'}
+    for a in anexos:
+        textos[a['nome']] = str(a.get('conteudo') or '')
+    return textos
+
+
+def diferenca_do_pedido(item) -> str:
+    """``diff`` unificado entre o que está publicado (``SKILL.md`` + anexos da
+    ``versao_publicada``) e o texto atual do item; skill nova compara com nada."""
+    ligacao = link(item)
+    antes: dict[str, str] = {}
+    if ligacao is not None and ligacao.pasta is not None and ligacao.versao_publicada:
+        publicada = (PromptLibraryVersion.query
+                     .filter_by(law_firm_id=item.law_firm_id, item_id=item.id, versao=ligacao.versao_publicada)
+                     .first())
+        if publicada is not None:
+            antes = _textos_da_skill(publicada.descricao, publicada.corpo, svc.anexos(publicada))
+    depois = _textos_da_skill(item.descricao, item.corpo, svc.anexos(item))
+    partes = []
+    for nome in sorted(set(antes) | set(depois), key=lambda n: (n != 'SKILL.md', n)):
+        a, d = antes.get(nome), depois.get(nome)
+        if a == d:
+            continue
+        linhas = difflib.unified_diff((a or '').splitlines(keepends=True), (d or '').splitlines(keepends=True),
+                                      fromfile=f'a/{nome}' if a is not None else '/dev/null',
+                                      tofile=f'b/{nome}' if d is not None else '/dev/null')
+        partes.append(''.join(linha if linha.endswith('\n') else linha + '\n' for linha in linhas))
+    return ''.join(partes) or TELA_SEM_DIFERENCA
+
+
+def aviso_do_salvar(item) -> tuple[str, str] | None:
+    """``(mensagem, categoria do flash)`` do envio feito pelo salvar (``item._estado_github``).
+
+    Nunca alarma: o item já está salvo na Biblioteca; só conflito e erro saem
+    como aviso, com a mensagem gravada na linha.
+    """
+    estado = getattr(item, '_estado_github', None)
+    if estado == 'aguardando':
+        return TELA_AGUARDANDO, 'info'
+    if estado == 'ok':
+        return TELA_OK, 'info'
+    if estado == 'pendente':
+        return TELA_PENDENTE, 'info'
+    if estado == 'desligado':
+        return TELA_DESLIGADO, 'info'
+    if estado in ('conflito', 'erro'):
+        ligacao = link(item)
+        return ((ligacao.mensagem if ligacao is not None else None) or TELA_FALHA), 'warning'
+    return None
+
+
+def sincronizar_agora(cfg: Config | None = None) -> dict:
+    """"Sincronizar agora" da tela: a rodada do cron (trazer + reenviar pendentes)
+    com a trava, sem esperar por outra sincronização (``TravaOcupada``)."""
+    cfg = cfg or configuracao()
+    if cfg is None:
+        raise svc.ErroBiblioteca(MENSAGEM_RECURSO_DESLIGADO)
+    with trava(cfg, esperar=False):
+        resumo = trazer(cfg)
+        resumo.update(enviar_pendentes(cfg, esperar=False))
+    return resumo

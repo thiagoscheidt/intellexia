@@ -123,6 +123,20 @@ class RepositorioSkills:
             achados[rel] = sha
         return achados
 
+    def arquivos_com_tamanho(self, commit: str, prefixo: str) -> dict:
+        """``{caminho_relativo: (blob_sha, tamanho)}`` por ``ls-tree -l``, sem ler o conteúdo."""
+        prefixo = prefixo.strip('/')
+        saida = self._git('ls-tree', '-r', '-l', '-z', commit, '--', prefixo + '/')
+        achados = {}
+        for linha in saida.split(b'\0'):
+            if not linha:
+                continue
+            meta, caminho = linha.split(b'\t', 1)
+            partes = meta.split()
+            tamanho = int(partes[3]) if partes[3].isdigit() else 0  # '-' em submódulo
+            achados[caminho.decode('utf-8')[len(prefixo) + 1:]] = (partes[2].decode(), tamanho)
+        return achados
+
     def ler(self, commit: str, caminho: str) -> bytes:
         return self._git('cat-file', 'blob', f'{commit}:{caminho}')
 

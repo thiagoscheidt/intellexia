@@ -1368,6 +1368,330 @@ def test_arquivos(tmp, firm, us):
         _restaurar_ambiente(anterior)
 
 
+# ── seção 8: tela da Biblioteca, fila de aprovação e chip na header ──────────
+
+def test_tela(tmp, firm, us):
+    print('\n== Tela: selo, fila de aprovação e chip ==')
+    import re
+    import subprocess as sp
+    import threading
+    from sqlalchemy import event
+    from app.models import db, PromptLibraryGithub, PromptLibraryItem
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+    from main import app
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def ligacao_do(item_id):
+        db.session.expire_all()
+        return PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, item_id=item_id).first()
+
+    def cliente(user):
+        c = app.test_client()
+        with c.session_transaction() as sess:
+            sess.clear()
+            sess['user_id'] = user.id
+            sess['law_firm_id'] = firm.id
+            sess['user_role'] = user.role
+            sess['user_name'] = user.name
+        return c
+
+    def flashes(c, categoria=None):
+        with c.session_transaction() as sess:
+            lista = sess.pop('_flashes', [])
+        return [m for cat, m in lista if categoria is None or cat == categoria]
+
+    def chip(html):
+        m = re.search(r'<a class="module-counter-chip"[^>]*filtro=aguardando[^>]*>.*?</a>', html, re.S)
+        return m.group(0) if m else ''
+
+    def versao_do_modal(html):
+        m = re.search(r'name="versao" value="(\d+)"', html)
+        return int(m.group(1)) if m else None
+
+    def input_comando(html):
+        m = re.search(r'<input[^>]*id="plbComando"[^>]*>', html, re.S)
+        return m.group(0) if m else ''
+
+    def form_de(it, **mudar):
+        dados = {'titulo': it.titulo, 'descricao': it.descricao or '', 'corpo': it.corpo, 'tipo': it.tipo,
+                 'area': it.area, 'visibilidade': it.visibilidade}
+        dados.update(mudar)
+        lista = svc.anexos(it)
+        dados['anexo_nome'] = [a['nome'] for a in lista]
+        dados['anexo_conteudo'] = [a['conteudo'] for a in lista]
+        return dados
+
+    def skill_nova(user, titulo, comando):
+        return svc.criar(user, {'titulo': titulo, 'comando': comando, 'descricao': 'Quando triar',
+                                'corpo': f'# {titulo}\n\nTexto.\n', 'tipo': 'skill', 'area': 'geral',
+                                'visibilidade': 'escritorio', 'anexos': []}, True)
+
+    (tmp / 'r8').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r8')
+    fx.commit_externo(remoto, {f'{fx.RAIZ}/criacao/assets/petição modelo.docx': fx.DOCX}, 'modelo com acento')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r8' / 'local')
+    os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+    try:
+        sgs.trazer()
+        admin, lawyer = us['admin'], us['lawyer']
+        fap_id = item('fap_juris').id
+        org_id = item('organizacao_da_inicial').id
+        cri_id = item('criacao').id
+        ca, cl = cliente(admin), cliente(lawyer)
+
+        # Cliente git: listagem com tamanho, sem ler blob.
+        lg = ligacao_do(org_id)
+        repo = sgs._repositorio(sgs.configuracao())
+        com_tamanho = repo.arquivos_com_tamanho(lg.commit_sha, f'{fx.RAIZ}/organizacao-da-inicial')
+        check('ls-tree -l: sha e tamanho', com_tamanho.get('scripts/grifo.py')
+              == (json.loads(lg.arquivos_json)['scripts/grifo.py'], len(fx.GRIFO)), str(com_tamanho))
+        ler_original = gc.RepositorioSkills.ler
+
+        def _nao_ler(*a, **k):
+            raise AssertionError('leu o blob inteiro')
+        gc.RepositorioSkills.ler = _nao_ler
+        try:
+            lista = sgs.arquivos_da_skill(item('criacao'))
+        except AssertionError:
+            lista = None
+        finally:
+            gc.RepositorioSkills.ler = ler_original
+        por = {a['caminho']: a for a in lista or []}
+        check('arquivos_da_skill não lê os blobs', lista is not None)
+        check('editável pelo nome: Modelo sim; Planilha e .docx não',
+              por.get('Modelo', {}).get('editavel') is True and por.get('Planilha', {}).get('editavel') is False
+              and por.get('assets/modelo.docx', {}).get('editavel') is False
+              and por.get('assets/modelo.docx', {}).get('tamanho') == len(fx.DOCX), str(por))
+
+        # Índice sem pedido.
+        html = cl.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        check('selo no card', 'No Claude do escritório · GitHub' in html)
+        check('lawyer: sem chip', not chip(html))
+        check('lawyer: sem "Sincronizar agora"', 'Sincronizar agora' not in html)
+        html = ca.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        check('admin sem pedido: sem chip', not chip(html))
+        check('admin: "Sincronizar agora"', 'Sincronizar agora' in html)
+
+        # Lawyer salva skill publicada: vira pedido, aviso sem alarde.
+        n = fx.contar_commits(remoto)
+        r = cl.post(f'/prompts/{fap_id}/editar',
+                    data=form_de(item('fap_juris'), corpo=item('fap_juris').corpo + 'Texto do lawyer.\n'))
+        check('lawyer salva: redireciona', r.status_code == 302, str(r.status_code))
+        check('salvar do lawyer: "Aguardando aprovação…" como info',
+              'Aguardando aprovação de um administrador' in flashes(cl, 'info'))
+        check('salvar do lawyer: nenhum commit', fx.contar_commits(remoto) == n)
+
+        html = ca.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        bloco = chip(html)
+        check('admin com 1 pedido: chip com o badge 1', 'bi-box-seam' in bloco and '>1<' in bloco
+              and 'text-bg-warning' in bloco and 'Skills' in bloco, bloco[:300])
+        html = cl.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        check('lawyer com pedido aberto: sem chip', not chip(html))
+        check('card mostra aguardando', 'Aguardando aprovação de um administrador' in html)
+        html = ca.get('/prompts/?aba=escritorio&filtro=aguardando').get_data(as_text=True)
+        check('filtro "aguardando" chega à tela', 'filtro: "aguardando"' in html and 'data-filtro="pedido"' in html)
+
+        # Lawyer não aprova.
+        r = cl.post(f'/prompts/{fap_id}/aprovar', data={'versao': item('fap_juris').versao})
+        check('lawyer aprova: redireciona com flash de permissão', r.status_code == 302
+              and any('Só administradores' in m for m in flashes(cl, 'danger')))
+        check('lawyer aprova: nada muda', ligacao_do(fap_id).pedido_estado == 'aguardando'
+              and fx.contar_commits(remoto) == n)
+
+        # Admin abre o pedido; o lawyer edita depois; aprovar o que foi visto é recusado.
+        html = ca.get(f'/prompts/{fap_id}/editar').get_data(as_text=True)
+        check('admin vê Aprovar e Recusar', 'Aprovar' in html and 'Recusar' in html)
+        check('modal com a diferença em <pre>',
+              re.search(r'<pre[^>]*>(?:(?!</pre>).)*\+Texto do lawyer\.', html, re.S) is not None)
+        vista = versao_do_modal(html)
+        check('modal leva a versão exibida', vista == item('fap_juris').versao, str(vista))
+        svc.editar(item('fap_juris'), lawyer, {'corpo': item('fap_juris').corpo + 'Mais do lawyer.\n'})
+        versao_depois = item('fap_juris').versao
+        r = ca.post(f'/prompts/{fap_id}/aprovar', data={'versao': vista})
+        check('versão mudou depois do GET: flash danger', r.status_code == 302
+              and any('mudou depois' in m for m in flashes(ca, 'danger')))
+        check('versão mudou: nada enviado, pedido aguardando', fx.contar_commits(remoto) == n
+              and ligacao_do(fap_id).pedido_estado == 'aguardando' and item('fap_juris').versao == versao_depois)
+        for ruim in ({}, {'versao': 'abc'}, {'versao': ''}):
+            r = ca.post(f'/prompts/{fap_id}/aprovar', data=ruim)
+            check(f'versão inválida {ruim}: flash danger e nada muda', r.status_code == 302
+                  and flashes(ca, 'danger') and fx.contar_commits(remoto) == n
+                  and ligacao_do(fap_id).pedido_estado == 'aguardando')
+
+        vista = versao_do_modal(ca.get(f'/prompts/{fap_id}/editar').get_data(as_text=True))
+        r = ca.post(f'/prompts/{fap_id}/aprovar', data={'versao': vista})
+        check('admin aprova: pedido encerrado e enviado', ligacao_do(fap_id).pedido_estado == 'nenhum'
+              and fx.contar_commits(remoto) == n + 1, ligacao_do(fap_id).pedido_estado)
+        check('aprovar: flash de sucesso', bool(flashes(ca, 'success')))
+        check('sem pedido: chip some', not chip(ca.get('/prompts/').get_data(as_text=True)))
+
+        # Recusar.
+        svc.editar(item('fap_juris'), lawyer, {'corpo': item('fap_juris').corpo + 'Pedido ruim.\n'})
+        r = ca.post(f'/prompts/{fap_id}/recusar', data={'motivo': '  '})
+        check('recusar sem motivo: danger e nada muda', bool(flashes(ca, 'danger'))
+              and ligacao_do(fap_id).pedido_estado == 'aguardando')
+        r = cl.post(f'/prompts/{fap_id}/recusar', data={'motivo': 'x'})
+        check('lawyer não recusa', bool(flashes(cl, 'danger')) and ligacao_do(fap_id).pedido_estado == 'aguardando')
+        r = ca.post(f'/prompts/{fap_id}/recusar', data={'motivo': 'Texto fora do padrão'})
+        check('admin recusa', ligacao_do(fap_id).pedido_estado == 'recusado' and bool(flashes(ca, 'success')))
+        html = cl.get(f'/prompts/{fap_id}/editar').get_data(as_text=True)
+        check('quem pediu vê o motivo', 'Pedido recusado: Texto fora do padrão' in html)
+
+        # Editor de skill sincronizada.
+        html = cl.get(f'/prompts/{org_id}/editar').get_data(as_text=True)
+        inp = input_comando(html)
+        check('comando desabilitado', 'disabled' in inp, inp)
+        check('dica do comando', 'É o nome da skill no Claude; não muda enquanto estiver publicada' in html)
+        check('scripts/grifo.py listado com link para o arquivo', 'scripts/grifo.py' in html
+              and f'/prompts/{org_id}/arquivo?caminho=scripts' in html)
+        check('selo "alterado só pelo GitHub"', 'alterado só pelo GitHub' in html)
+        check('estado no editor', 'No Claude do escritório' in html)
+        cfg_ssh = sgs.Config(remote='git@github-skills:advrodriguez/skills-intellexia.git', branch='main',
+                             pasta=fx.RAIZ, law_firm_id=firm.id, enviar=True, local=tmp)
+        check('link do GitHub derivado do remoto', sgs.url_github(cfg_ssh, 'fap-juris')
+              == f'https://github.com/advrodriguez/skills-intellexia/tree/main/{fx.RAIZ}/fap-juris')
+        check('remoto local: sem link', sgs.url_github(sgs.configuracao(), 'fap-juris') is None
+              and 'Abrir no GitHub' not in html)
+        check('lawyer não vê Despublicar nem Aprovar', 'Despublicar' not in html and 'plbAprovar' not in html)
+
+        # Arquivo com acento no nome: download seguro, nunca 500.
+        r = cl.get(f'/prompts/{cri_id}/arquivo', query_string={'caminho': 'assets/petição modelo.docx'})
+        cd = r.headers.get('Content-Disposition', '')
+        check('nome com acento: attachment com filename* UTF-8', r.status_code == 200 and 'attachment' in cd
+              and "filename*=UTF-8''peti%C3%A7%C3%A3o" in cd and r.data == fx.DOCX, f'{r.status_code} {cd}')
+
+        # Salvar de admin: o estado do envio, sem alarde.
+        r = ca.post(f'/prompts/{org_id}/editar', data=form_de(item('organizacao_da_inicial'),
+                                                                corpo=item('organizacao_da_inicial').corpo
+                                                                + 'Ajuste do admin.\n'))
+        check('salvar do admin: "No Claude do escritório"', r.status_code == 302
+              and 'No Claude do escritório' in flashes(ca, 'info'))
+        os.environ['SKILLS_GIT_ENVIAR'] = 'false'
+        r = ca.post(f'/prompts/{org_id}/editar', data=form_de(item('organizacao_da_inicial'),
+                                                                corpo=item('organizacao_da_inicial').corpo
+                                                                + 'Outro ajuste.\n'))
+        check('salvar com envio desligado: aviso', r.status_code == 302
+              and 'Publicação desligada neste ambiente' in flashes(ca, 'info'))
+        html = ca.get(f'/prompts/{org_id}/editar').get_data(as_text=True)
+        check('editor mostra "Publicação desligada"', 'Publicação desligada neste ambiente' in html)
+        os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+
+        # Publicar skill nova: pedido do lawyer, aprovação do admin.
+        nova_id = skill_nova(lawyer, 'Triagem nova', 'triagem_nova').id
+        html = cl.get(f'/prompts/{nova_id}/editar').get_data(as_text=True)
+        check('lawyer: "Pedir publicação…"', 'Pedir publicação no Claude do escritório' in html
+              and 'No Claude do escritório · GitHub' not in html)
+        html = ca.get(f'/prompts/{nova_id}/editar').get_data(as_text=True)
+        check('admin: "Publicar…"', 'Publicar no Claude do escritório' in html and 'Pedir publicação' not in html)
+        cl.post(f'/prompts/{nova_id}/publicar')
+        lg = ligacao_do(nova_id)
+        check('pedido de skill nova aguardando', lg is not None and lg.pasta is None
+              and lg.pedido_estado == 'aguardando' and bool(flashes(cl, 'success')))
+        html = ca.get(f'/prompts/{nova_id}/editar').get_data(as_text=True)
+        vista = versao_do_modal(html)
+        check('skill nova: modal com a diferença', vista is not None and '+# Triagem nova' in html)
+        ca.post(f'/prompts/{nova_id}/aprovar', data={'versao': vista})
+        lg = ligacao_do(nova_id)
+        check('aprovada: pasta criada no GitHub', lg is not None and lg.pasta == 'triagem-nova'
+              and fx.ler_remoto(remoto, f'{fx.RAIZ}/triagem-nova/SKILL.md') is not None,
+              f'{lg and lg.pasta} {flashes(ca)}')
+
+        # Despublicar.
+        html = ca.get(f'/prompts/{nova_id}/editar').get_data(as_text=True)
+        check('admin vê Despublicar com os arquivos', 'Despublicar' in html and 'plbDespublicar' in html)
+        cl.post(f'/prompts/{nova_id}/despublicar')
+        check('lawyer não despublica', bool(flashes(cl, 'danger')) and ligacao_do(nova_id) is not None)
+        ca.post(f'/prompts/{nova_id}/despublicar')
+        check('admin despublica', ligacao_do(nova_id) is None
+              and fx.ler_remoto(remoto, f'{fx.RAIZ}/triagem-nova/SKILL.md') is None and bool(flashes(ca, 'success')))
+
+        # Sincronizar agora.
+        cl.post('/prompts/github/sincronizar')
+        check('lawyer não sincroniza', bool(flashes(cl, 'danger')))
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/fap-juris/teses.md': b'Tese nova\n'}, 'tese nova')
+        ca.post('/prompts/github/sincronizar')
+        check('admin sincroniza', bool(flashes(ca, 'success'))
+              and any(a['nome'] == 'teses.md' for a in svc.anexos(item('fap_juris'))))
+        cfg = sgs.configuracao()
+        pronto, soltar = threading.Event(), threading.Event()
+
+        def segurar():
+            with sgs.trava(cfg, esperar=True):
+                pronto.set()
+                soltar.wait(10)
+        t = threading.Thread(target=segurar)
+        t.start()
+        pronto.wait(5)
+        try:
+            ca.post('/prompts/github/sincronizar')
+            msgs = flashes(ca)
+        finally:
+            soltar.set()
+            t.join()
+        check('trava ocupada: "sincronização em andamento"', any('sincronização em andamento' in m for m in msgs),
+              str(msgs))
+
+        # Sem N+1 na listagem: mais itens não somam consultas.
+        contador = [0]
+
+        def contar(*a, **k):
+            contador[0] += 1
+        event.listen(db.engine, 'before_cursor_execute', contar)
+        try:
+            ca.get('/prompts/')
+            contador[0] = 0
+            ca.get('/prompts/')
+            antes = contador[0]
+            for k in range(6):
+                skill_nova(lawyer, f'Extra {k}', f'extra_{k}')
+            svc.editar(item('organizacao_da_inicial'), lawyer, {'corpo': 'Pedido de novo.\n'})
+            ca.get('/prompts/')
+            contador[0] = 0
+            ca.get('/prompts/')
+            depois = contador[0]
+        finally:
+            event.remove(db.engine, 'before_cursor_execute', contar)
+        check('índice sem consulta por item', depois - antes < 3, f'{antes} → {depois}')
+
+        # Recurso desligado: nada do GitHub e nenhum subprocess.
+        check('há pedido aberto antes de desligar', sgs.pedidos_pendentes(firm.id) >= 1)
+        os.environ['SKILLS_GIT_REMOTE'] = ''
+        chamadas = []
+        popen = sp.Popen
+
+        class Espiao(popen):
+            def __init__(self, *a, **k):
+                chamadas.append(a)
+                super().__init__(*a, **k)
+        sp.Popen = Espiao
+        try:
+            paginas = {
+                'índice admin': ca.get('/prompts/?aba=escritorio').get_data(as_text=True),
+                'filtro admin': ca.get('/prompts/?aba=escritorio&filtro=aguardando').get_data(as_text=True),
+                'editor sincronizado': ca.get(f'/prompts/{org_id}/editar').get_data(as_text=True),
+                'editor lawyer': cl.get(f'/prompts/{fap_id}/editar').get_data(as_text=True),
+                'skill nova': cl.get(f'/prompts/{skill_nova(lawyer, "Outra", "outra").id}/editar').get_data(as_text=True),
+            }
+        finally:
+            sp.Popen = popen
+        for nome, h in paginas.items():
+            achados = [t for t in ('GitHub', 'mc-label">Skills', 'data-filtro="pedido"', 'Sincronizar agora', 'Pedir publicação',
+                                   'Publicar no Claude', 'Claude do escritório', 'plbAprovar') if t in h]
+            check(f'desligado ({nome}): nada do GitHub', not achados, str(achados))
+        check('desligado: comando editável', 'disabled' not in input_comando(paginas['editor sincronizado']))
+        check('desligado: nenhum subprocess', not chamadas, str(chamadas[:2]))
+        os.environ['SKILLS_GIT_LAW_FIRM_ID'] = str(firm.id + 999)
+        os.environ['SKILLS_GIT_REMOTE'] = str(remoto)
+        h = ca.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        check('outro escritório: nada do GitHub', 'GitHub' not in h and not chip(h))
+    finally:
+        _restaurar_ambiente(anterior)
+
+
 def main():
     test_formato()
     tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
@@ -1385,6 +1709,8 @@ def main():
                 test_aprovacao(tmp, firm, us)
                 firm, us = _setup_db()
                 test_arquivos(tmp, firm, us)
+                firm, us = _setup_db()
+                test_tela(tmp, firm, us)
             finally:
                 _cleanup_db()
     finally:

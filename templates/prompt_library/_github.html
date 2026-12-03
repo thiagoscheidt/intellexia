@@ -1,0 +1,179 @@
+{#- Claude do escritório (skills sincronizadas com o GitHub): selo do card, bloco
+    do editor e modais de aprovação e despublicação. Tudo recebe o resumo de
+    skills_github_service.resumo_para_tela (``g``); com o recurso desligado ele
+    é None e nada daqui é desenhado. -#}
+
+{% macro icone_estado(g) -%}
+{%- if g.estado in ('conflito', 'erro') -%}bi-exclamation-triangle
+{%- elif g.estado == 'pendente' -%}bi-arrow-repeat
+{%- elif g.estado == 'desligado' -%}bi-pause-circle
+{%- else -%}bi-check2-circle{%- endif -%}
+{%- endmacro %}
+
+{% macro selo_card(i) %}
+{%- set g = i.github -%}
+{%- if g -%}
+  {% if g.sincronizada %}
+  <span class="plb-selo plb-selo-github" title="{{ g.mensagem }}{% if g.detalhe and g.detalhe != g.mensagem %} — {{ g.detalhe }}{% endif %}"><i class="bi bi-box-seam"></i> No Claude do escritório · GitHub</span>
+  {% if g.estado in ('conflito', 'erro', 'pendente') %}
+  <span class="plb-selo plb-selo-github-{{ 'alerta' if g.estado != 'pendente' else 'espera' }}" title="{{ g.mensagem }}"><i class="bi {{ icone_estado(g) }}"></i> {{ 'Enviando…' if g.estado == 'pendente' else ('Conflito' if g.estado == 'conflito' else 'Erro no envio') }}</span>
+  {% endif %}
+  {% endif %}
+  {% if g.pedido_estado == 'aguardando' %}
+    {% if g.eh_admin and i.pode_editar %}
+    <a class="plb-selo plb-selo-pedido" href="{{ url_for('prompt_library.editar', item_id=i.id, _anchor='github') }}" title="{{ g.mensagem_pedido }} — abrir para revisar"><i class="bi bi-hourglass-split"></i> {{ g.mensagem_pedido }} · revisar</a>
+    {% else %}
+    <span class="plb-selo plb-selo-pedido"><i class="bi bi-hourglass-split"></i> {{ g.mensagem_pedido }}</span>
+    {% endif %}
+  {% elif g.pedido_estado == 'recusado' and i.meu %}
+  <span class="plb-selo plb-selo-github-alerta" title="{{ g.mensagem_pedido }}"><i class="bi bi-x-circle"></i> Pedido recusado</span>
+  {% endif %}
+{%- endif -%}
+{% endmacro %}
+
+{% macro bloco_editor(item, g) %}
+<div class="card mt-3 plb-github" id="github"><div class="card-body">
+  <div class="fw-semibold mb-2"><i class="bi bi-box-seam me-1"></i>Claude do escritório</div>
+
+  {% if g.sincronizada %}
+  <span class="plb-selo plb-selo-github"><i class="bi bi-box-seam"></i> No Claude do escritório · GitHub</span>
+  <div class="plb-github-estado plb-github-{{ g.estado or 'ok' }} mt-2" {% if g.detalhe and g.detalhe != g.mensagem %}title="{{ g.detalhe }}"{% endif %}>
+    <i class="bi {{ icone_estado(g) }} me-1"></i>{{ g.mensagem }}
+  </div>
+  <div class="small text-body-secondary mt-1">
+    {% if g.sincronizado_em %}Última sincronização: {{ g.sincronizado_em|datetime_sp }}{% endif %}
+    {% if g.versao_publicada and g.versao_publicada != g.versao_atual %}
+    <div>No Claude está a versão {{ g.versao_publicada }}; aqui, a {{ g.versao_atual }}.</div>
+    {% endif %}
+  </div>
+  {% if g.url_github %}
+  <a class="plb-github-link small d-inline-block mt-1" href="{{ g.url_github }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right me-1"></i>Abrir no GitHub</a>
+  {% endif %}
+
+  <div class="fw-semibold small mt-3 mb-1">Arquivos da skill</div>
+  {% if g.erro_arquivos %}
+  <div class="small text-body-secondary">{{ g.erro_arquivos }}</div>
+  {% endif %}
+  <ul class="plb-github-arquivos list-unstyled mb-0">
+    {% for a in g.arquivos or [] %}
+    <li>
+      {% if a.editavel %}
+      <i class="bi bi-file-earmark-text"></i>
+      <span class="font-monospace">{{ a.caminho }}</span>
+      <span class="text-body-secondary">· {{ 'o texto acima' if a.caminho == 'SKILL.md' else 'anexo, editável' }}</span>
+      {% else %}
+      <i class="bi bi-lock" title="Só leitura"></i>
+      <a class="font-monospace" href="{{ url_for('prompt_library.arquivo_da_skill', item_id=item.id, caminho=a.caminho) }}" target="_blank" rel="noopener">{{ a.caminho }}</a>
+      <span class="text-body-secondary">· {{ a.tamanho|filesizeformat }}</span>
+      <span class="plb-selo plb-selo-so-github">alterado só pelo GitHub</span>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <div class="small text-body-secondary">Esta skill ainda não está no Claude do escritório (a organização no Claude, para todos).</div>
+  {% if g.mensagem %}
+  <div class="plb-github-estado plb-github-erro mt-2"><i class="bi bi-exclamation-triangle me-1"></i>{{ g.mensagem }}</div>
+  {% endif %}
+  {% endif %}
+
+  {% if g.mensagem_pedido %}
+  <div class="plb-github-pedido plb-github-pedido-{{ g.pedido_estado }} mt-2">
+    <i class="bi {{ 'bi-hourglass-split' if g.pedido_estado == 'aguardando' else ('bi-x-circle' if g.pedido_estado == 'recusado' else 'bi-info-circle') }} me-1"></i>{{ g.mensagem_pedido }}
+  </div>
+  {% endif %}
+  {% if g.pedido_estado == 'aguardando' and g.eh_admin and not g.publicacao_ligada %}
+  <div class="small text-body-secondary mt-1">{{ g.mensagem or '' }} Aprovar só no ambiente que envia ao GitHub.</div>
+  {% endif %}
+
+  {% if g.pode_aprovar or g.pode_publicar or g.pode_despublicar %}
+  <div class="d-grid gap-2 mt-3">
+    {% if g.pode_aprovar %}
+    <button type="button" class="btn btn-warning" data-bs-toggle="modal" data-bs-target="#plbAprovar"><i class="bi bi-clipboard-check me-1"></i>Revisar o pedido</button>
+    {% endif %}
+    {% if g.pode_publicar %}
+    {# O bloco fica dentro do formulário do editor: o botão aponta para o
+       formulário próprio, desenhado fora dele (em ``modais``). #}
+    {% if g.eh_admin %}
+    <button type="submit" form="plbPublicar" class="btn btn-outline-primary"><i class="bi bi-box-seam me-1"></i>Publicar no Claude do escritório</button>
+    {% else %}
+    <button type="submit" form="plbPublicar" class="btn btn-outline-primary"><i class="bi bi-send me-1"></i>Pedir publicação no Claude do escritório</button>
+    {% endif %}
+    <div class="small text-body-secondary">{{ 'A skill vai para o Claude de todos do escritório.' if g.eh_admin else 'Um administrador revisa e publica para todos.' }} Salve as alterações antes.</div>
+    {% endif %}
+    {% if g.pode_despublicar %}
+    <button type="button" class="btn btn-outline-danger btn-sm" data-bs-toggle="modal" data-bs-target="#plbDespublicar"><i class="bi bi-box-arrow-down me-1"></i>Despublicar</button>
+    {% endif %}
+  </div>
+  {% endif %}
+</div></div>
+{% endmacro %}
+
+{% macro modais(item, g, diferenca, versao_do_pedido) %}
+{% if g.pode_publicar %}
+<form id="plbPublicar" method="post" action="{{ url_for('prompt_library.publicar', item_id=item.id) }}" class="d-none"></form>
+{% endif %}
+{% if g.pode_aprovar and diferenca is not none %}
+<div class="modal fade" id="plbAprovar" tabindex="-1" aria-labelledby="plbAprovarTitulo" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="plbAprovarTitulo"><i class="bi bi-clipboard-check me-1"></i>Pedido de publicação · {{ item.titulo }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+      </div>
+      <div class="modal-body">
+        <p class="small mb-2">
+          {% if g.sincronizada %}
+          Diferença entre o que está no Claude do escritório (versão {{ g.versao_publicada or '—' }}) e o pedido (versão {{ versao_do_pedido }}).
+          {% else %}
+          Skill nova: tudo o que vai para o Claude do escritório (versão {{ versao_do_pedido }}).
+          {% endif %}
+          Aprovado, vai ao GitHub e chega ao Claude de todos.
+        </p>
+        <pre class="plb-pre plb-diff">{% for linha in diferenca.splitlines() %}<span class="{{ 'plb-diff-mais' if linha.startswith('+') and not linha.startswith('+++') else ('plb-diff-menos' if linha.startswith('-') and not linha.startswith('---') else ('plb-diff-arq' if linha.startswith(('+++', '---', '@@')) else '')) }}">{{ linha }}</span>
+{% endfor %}</pre>
+        <form method="post" action="{{ url_for('prompt_library.recusar', item_id=item.id) }}" class="mt-3" id="plbRecusarForm">
+          <label class="form-label small fw-semibold" for="plbMotivo">Recusar: diga o motivo (quem pediu vai ver)</label>
+          <div class="d-flex gap-2 align-items-start">
+            <textarea class="form-control form-control-sm" id="plbMotivo" name="motivo" rows="2" maxlength="1000" required></textarea>
+            <button type="submit" class="btn btn-outline-danger btn-sm text-nowrap"><i class="bi bi-x-lg me-1"></i>Recusar</button>
+          </div>
+        </form>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Fechar</button>
+        <form method="post" action="{{ url_for('prompt_library.aprovar', item_id=item.id) }}">
+          <input type="hidden" name="versao" value="{{ versao_do_pedido }}">
+          <button type="submit" class="btn btn-success"><i class="bi bi-check-lg me-1"></i>Aprovar e publicar</button>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% if g.pode_despublicar %}
+<div class="modal fade" id="plbDespublicar" tabindex="-1" aria-labelledby="plbDespublicarTitulo" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-scrollable">
+    <form class="modal-content" method="post" action="{{ url_for('prompt_library.despublicar', item_id=item.id) }}">
+      <div class="modal-header">
+        <h5 class="modal-title" id="plbDespublicarTitulo">Despublicar “{{ item.titulo }}”?</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+      </div>
+      <div class="modal-body">
+        <p class="small">A skill some do Claude de todos do escritório: a pasta <code>{{ g.pasta }}</code> é apagada do GitHub. Ela continua aqui na biblioteca.</p>
+        <p class="small mb-1">Saem do GitHub estes arquivos{% if (g.arquivos or [])|rejectattr('editavel')|list %} — os marcados com <i class="bi bi-lock"></i> só existem lá e não ficam guardados aqui{% endif %}:</p>
+        <ul class="plb-github-arquivos list-unstyled small mb-0">
+          {% for a in g.arquivos or [] %}
+          <li><i class="bi {{ 'bi-file-earmark-text' if a.editavel else 'bi-lock' }}"></i> <span class="font-monospace">{{ a.caminho }}</span></li>
+          {% endfor %}
+        </ul>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+        <button type="submit" class="btn btn-danger"><i class="bi bi-box-arrow-down me-1"></i>Despublicar</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+{% endmacro %}

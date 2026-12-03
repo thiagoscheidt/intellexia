@@ -2,6 +2,7 @@
 
 {% from "partials/user_avatar.html" import user_avatar %}
 {% from "prompt_library/_ferramentas.html" import modal_ferramentas %}
+{% from "prompt_library/_github.html" import selo_card %}
 
 {% block title %}Biblioteca de IA{% endblock %}
 
@@ -19,6 +20,7 @@
 <article class="plb-card{% if i.recomendado %} rec{% endif %}" id="item-{{ i.id }}" data-id="{{ i.id }}"
          data-abas="{{ abas|join(' ') }}" data-tipo="{{ i.tipo }}" data-area="{{ i.area }}"
          data-rec="{{ 1 if i.recomendado else 0 }}" data-usa="{{ 1 if (i.usa_intellexia or i.ferramentas) else 0 }}"
+         data-pedido="{{ 'aguardando' if i.github and i.github.pedido_estado == 'aguardando' else '' }}"
          data-usos="{{ i.usos }}" data-atualizado="{{ i.atualizado_em or '' }}" data-titulo="{{ i.titulo }}"
          data-busca="{{ [i.titulo, i.descricao, i.corpo, i.autor, i.area_rotulo, i.tipo_rotulo, i.comando, i.ferramentas|join(' ')]|join(' ') }}">
   <div class="plb-topo">
@@ -35,6 +37,7 @@
     {% endif %}
   </div>
   <div class="plb-selos">
+    {% if i.github %}{{ selo_card(i) }}{% endif %}
     {% if i.recomendado %}<span class="plb-selo plb-selo-rec"><i class="bi bi-patch-check-fill"></i> Recomendado</span>{% endif %}
     {% if i.campos %}<span class="plb-selo plb-selo-campo" title="{{ i.campos|join(', ') }}"><i class="bi bi-input-cursor-text"></i> {{ i.campos|length }} campo{{ 's' if i.campos|length > 1 }}</span>{% endif %}
     {% if i.ferramentas %}<span class="plb-selo plb-selo-dado" title="Ferramentas do IntellexIA que o roteiro chama: {{ i.ferramentas|join(', ') }}"><i class="bi bi-plug"></i> {{ i.ferramentas|length }} ferramenta{{ 's' if i.ferramentas|length > 1 }}</span>
@@ -169,6 +172,9 @@
           <h6>Selo</h6>
           <button type="button" class="plb-f" data-filtro="rec" data-valor="1"><span><i class="bi bi-patch-check-fill text-primary"></i>Recomendados</span><span class="n" data-conta-rec></span></button>
           <button type="button" class="plb-f" data-filtro="usa" data-valor="1"><span><i class="bi bi-plug"></i>Usa dados do IntellexIA</span><span class="n" data-conta-usa></span></button>
+          {% if github_ativo %}
+          <button type="button" class="plb-f" data-filtro="pedido" data-valor="aguardando"><span><i class="bi bi-hourglass-split"></i>Aguardando aprovação</span><span class="n" data-conta-pedido></span></button>
+          {% endif %}
         </div></div>
       </div>
 
@@ -176,6 +182,18 @@
         <div class="plb-grid" id="plbGrade">
           <div class="plb-secao" data-secao="rec" hidden><i class="bi bi-patch-check-fill text-primary"></i> Recomendados pelo escritório <small>— escolhidos pela coordenação</small></div>
           <div class="plb-secao" data-secao="todos" hidden><i class="bi bi-people"></i> Todos do escritório</div>
+          {% if pode_sincronizar %}
+          <div class="plb-aviso-ferr plb-github-barra" data-so-aba="escritorio" hidden>
+            <span class="plb-icone plb-selo-github"><i class="bi bi-box-seam"></i></span>
+            <div class="flex-grow-1">
+              <div class="fw-semibold">Skills no Claude do escritório (GitHub)</div>
+              <div class="small text-body-secondary">A sincronização roda sozinha a cada poucos minutos. {% if aguardando %}{{ aguardando }} pedido{{ 's' if aguardando > 1 }} de publicação aguardando aprovação.{% endif %}</div>
+            </div>
+            <form method="post" action="{{ url_for('prompt_library.sincronizar_github') }}">
+              <button type="submit" class="btn btn-outline-primary btn-sm"><i class="bi bi-arrow-repeat me-1"></i>Sincronizar agora</button>
+            </form>
+          </div>
+          {% endif %}
           {% for i in itens %}{{ card(i) }}{% endfor %}
           <div class="plb-aviso-ferr" data-so-aba="sistema" hidden>
             <span class="plb-icone plb-a-jur"><i class="bi bi-plug"></i></span>
@@ -311,6 +329,7 @@
 <script>
   window.PLB = {
     abaInicial: {{ aba|tojson }},
+    filtro: {{ filtro|tojson }},
     eh_admin: {{ 'true' if eh_admin else 'false' }},
     urls: {
       favorito: {{ url_for('prompt_library.favorito_json', item_id=0)|tojson }},

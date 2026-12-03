@@ -25,7 +25,10 @@
          desce ao lado de badges de pendência ensina a ignorar a área. Os
          badges aparecem só quando há o que fazer. #}
       {% set show_dou_chip = can_view_module('dou') %}
-      {% if show_communications_chip or show_fap_review_chip or show_deadlines_chip or show_dou_chip %}
+      {# Pedidos de publicação de skill no Claude do escritório: só admin e só com
+         o recurso ligado (o context processor da Biblioteca já devolve None fora disso). #}
+      {% set show_skills_chip = skills_github_pedidos %}
+      {% if show_communications_chip or show_fap_review_chip or show_deadlines_chip or show_dou_chip or show_skills_chip %}
       <li class="nav-item d-flex align-items-center">
         <div class="module-counters">
           {% if show_deadlines_chip %}
@@ -76,6 +79,14 @@
               fap_review_pending_counts.awaiting_approval if fap_review_pending_counts.awaiting_approval < 100 else
               '99+' }}</span>
             {% endif %}
+          </a>
+          {% endif %}
+          {% if show_skills_chip %}
+          <a class="module-counter-chip" href="{{ url_for('prompt_library.index', aba='escritorio', filtro='aguardando') }}"
+            title="Biblioteca de IA — {{ skills_github_pedidos }} pedido(s) de publicação no Claude do escritório aguardando aprovação">
+            <i class="bi bi-box-seam"></i>
+            <span class="mc-label">Skills</span>
+            <span class="badge rounded-pill text-bg-warning">{{ skills_github_pedidos if skills_github_pedidos < 100 else '99+' }}</span>
           </a>
           {% endif %}
           {% if show_dou_chip %}

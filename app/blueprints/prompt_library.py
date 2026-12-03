@@ -7,10 +7,13 @@ escritório). As regras ficam em ``prompt_library_service``; aqui só a tela.
 """
 from __future__ import annotations
 
+import io
 import json
+import logging
 
 from flask import (
-    Blueprint, abort, flash, jsonify, make_response, redirect, render_template, request, session, url_for,
+    Blueprint, abort, flash, jsonify, make_response, redirect, render_template, request, send_file, session,
+    url_for,
 )
 
 from app.models import User, db
@@ -18,6 +21,7 @@ from app.services import prompt_library_service as svc
 from app.services import skills_github_service as sgs
 
 prompt_library_bp = Blueprint('prompt_library', __name__, url_prefix='/prompts')
+logger = logging.getLogger(__name__)
 
 
 def _usuario() -> User:
@@ -45,6 +49,9 @@ def index():
     sistema = svc.prompts_do_sistema_com_uso(user.law_firm_id)
     meus = [i for i in itens if i['meu']]
     escritorio = [i for i in itens if i['visibilidade'] == 'escritorio']
+    eh_admin = str(user.role or '').lower() == 'admin'
+    github_ativo = sgs.ativo_para(user.law_firm_id)
+    filtro = request.args.get('filtro') if github_ativo else None
     return render_template(
         'prompt_library/index.html',
         itens=itens,
@@ -59,7 +66,11 @@ def index():
         tipos=svc.TIPOS,
         tipo_icone=svc.TIPO_ICONE,
         areas=svc.AREAS,
-        eh_admin=str(user.role or '').lower() == 'admin',
+        eh_admin=eh_admin,
+        github_ativo=github_ativo,
+        pode_sincronizar=github_ativo and eh_admin,
+        aguardando=sum(1 for i in itens if i['github'] and i['github']['pedido_estado'] == 'aguardando'),
+        filtro='aguardando' if filtro == 'aguardando' else '',
         ferramentas=svc.cards_ferramentas(user),
         aba=request.args.get('aba') or ('escritorio' if escritorio and not meus else 'meus'),
         # Texto de cada card para Copiar/Preencher, fora do HTML dos cards.
@@ -100,6 +111,8 @@ def _editor(item=None, dados: dict | None = None, erro: str | None = None, achad
                                'visibilidade': 'pessoal', 'usa_intellexia': False, 'anexos': []})
     user = _usuario()
     ferramentas = svc.cards_ferramentas(user)
+    github = sgs.resumo_para_tela(item, user, com_arquivos=True) if item is not None else None
+    diferenca = sgs.diferenca_do_pedido(item) if github and github['pode_aprovar'] else None
     ignoradas = dados.get('ferramentas_ignoradas')
     if isinstance(ignoradas, str):  # volta do formulário com erro: JSON do campo escondido
         ignoradas = svc._lista_json(ignoradas)
@@ -114,6 +127,10 @@ def _editor(item=None, dados: dict | None = None, erro: str | None = None, achad
         prefixo_comando=svc.prefixo_comando,
         # None = o editor decide sozinho (proibidas ficam de fora); lista = escolha feita.
         ferramentas_ignoradas=ignoradas,
+        github=github,
+        diferenca=diferenca,
+        # A versão mostrada na diferença: aprovar recusa se o item mudou depois.
+        versao_do_pedido=item.versao if diferenca is not None else None,
     ), status
 
 
@@ -130,6 +147,13 @@ def _salvar(item=None):
     except svc.ErroBiblioteca as e:
         return _editor(item, dados, str(e), status=400)
     flash(f'“{salvo.titulo}” salvo na biblioteca.', 'success')
+    try:
+        aviso = sgs.aviso_do_salvar(salvo)
+    except Exception:  # o item está salvo: o aviso do GitHub nunca vira erro da tela
+        logger.exception('biblioteca: aviso do GitHub do item %s', salvo.id)
+        aviso = None
+    if aviso:
+        flash(*aviso)
     return redirect(url_for('prompt_library.index', aba='escritorio' if salvo.visibilidade == 'escritorio' else 'meus',
                             _anchor=f'item-{salvo.id}'))
 
@@ -268,14 +292,145 @@ def arquivo_da_skill(item_id: int):
     except svc.ErroBiblioteca as e:
         abort(404, description=str(e))
     nome = caminho.rsplit('/', 1)[-1]
-    resp = make_response(conteudo)
     if _eh_texto(caminho, conteudo):
+        resp = make_response(conteudo)
         resp.headers['Content-Type'] = 'text/plain; charset=utf-8'
         resp.headers['X-Content-Type-Options'] = 'nosniff'
+        return resp
+    # send_file monta o Content-Disposition com filename* (RFC 5987) para nome
+    # com acento; caractere de controle (quebra de linha) sai antes, senão o
+    # cabeçalho seria recusado com 500.
+    nome = ''.join(ch for ch in nome if ch >= ' ' and ch != '\x7f').strip() or 'arquivo'
+    return send_file(io.BytesIO(conteudo), mimetype='application/octet-stream', as_attachment=True,
+                     download_name=nome)
+
+
+# ── Claude do escritório (skills no GitHub) ──────────────────────────────────
+
+def _voltar_ao_item(item):
+    if not svc.pode_editar(item, _usuario()):
+        return redirect(url_for('prompt_library.index', aba='escritorio', _anchor=f'item-{item.id}'))
+    return redirect(url_for('prompt_library.editar', item_id=item.id, _anchor='github'))
+
+
+def _flash_do_estado(estado: str, item, sucesso: str) -> None:
+    """Resultado de um envio (publicar, aprovar): ``ok`` é sucesso; o resto, o motivo gravado."""
+    if estado == 'ok':
+        flash(sucesso, 'success')
+        return
+    ligacao = sgs.link(item)
+    mensagem = sgs.mensagem_do_estado(ligacao) if ligacao is not None else None
+    flash(mensagem or sgs.TELA_FALHA, 'info' if estado == 'pendente' else 'warning')
+
+
+@prompt_library_bp.route('/<int:item_id>/publicar', methods=['POST'])
+def publicar(item_id: int):
+    user = _usuario()
+    item = _item_ou_404(item_id, user)
+    try:
+        estado = sgs.pedir_publicacao(item, user)
+    except (PermissionError, svc.ErroBiblioteca) as e:
+        flash(str(e), 'danger')
+        return _voltar_ao_item(item)
+    if estado == 'aguardando':
+        flash('Pedido enviado. ' + sgs.TELA_AGUARDANDO + '.', 'success')
     else:
-        resp.headers['Content-Type'] = 'application/octet-stream'
-        resp.headers['Content-Disposition'] = f'attachment; filename="{nome.replace(chr(34), "")}"'
-    return resp
+        _flash_do_estado(estado, item, 'Publicada no Claude do escritório.')
+    return _voltar_ao_item(item)
+
+
+@prompt_library_bp.route('/<int:item_id>/aprovar', methods=['POST'])
+def aprovar(item_id: int):
+    user = _usuario()
+    item = _item_ou_404(item_id, user)
+    try:
+        versao = int(request.form['versao'])
+    except (KeyError, TypeError, ValueError):
+        flash('Não deu para saber qual versão foi revista. Abra o pedido de novo e confira a diferença.', 'danger')
+        return _voltar_ao_item(item)
+    try:
+        estado = sgs.aprovar(item, user, versao=versao)
+    except (PermissionError, svc.ErroBiblioteca) as e:
+        flash(str(e), 'danger')
+        return _voltar_ao_item(item)
+    _flash_do_estado(estado, item, 'Aprovado: a skill foi ao Claude do escritório.')
+    return _voltar_ao_item(item)
+
+
+@prompt_library_bp.route('/<int:item_id>/recusar', methods=['POST'])
+def recusar(item_id: int):
+    user = _usuario()
+    item = _item_ou_404(item_id, user)
+    try:
+        sgs.recusar(item, user, request.form.get('motivo', ''))
+    except (PermissionError, svc.ErroBiblioteca) as e:
+        flash(str(e), 'danger')
+        return _voltar_ao_item(item)
+    flash('Pedido recusado. Quem pediu vê o motivo; a versão publicada continua no Claude.', 'success')
+    return _voltar_ao_item(item)
+
+
+@prompt_library_bp.route('/<int:item_id>/despublicar', methods=['POST'])
+def despublicar(item_id: int):
+    user = _usuario()
+    item = _item_ou_404(item_id, user)
+    try:
+        estado = sgs.despublicar(item, user)
+    except (PermissionError, svc.ErroBiblioteca) as e:
+        flash(str(e), 'danger')
+        return _voltar_ao_item(item)
+    if estado == 'ok':
+        flash('A skill saiu do Claude do escritório. Ela continua na biblioteca.', 'success')
+    else:
+        flash('A skill continua no Claude do escritório: não deu para remover a pasta no GitHub agora. '
+              'Tente de novo em instantes.', 'warning')
+    return _voltar_ao_item(item)
+
+
+@prompt_library_bp.route('/github/sincronizar', methods=['POST'])
+def sincronizar_github():
+    user = _usuario()
+    voltar = redirect(url_for('prompt_library.index', aba='escritorio'))
+    if not svc._eh_admin(user) or not sgs.ativo_para(user.law_firm_id):
+        flash('Só administradores sincronizam as skills do Claude do escritório.', 'danger')
+        return voltar
+    try:
+        resumo = sgs.sincronizar_agora()
+    except sgs.TravaOcupada:
+        flash('Outra sincronização em andamento: tente de novo em instantes.', 'info')
+        return voltar
+    except (svc.ErroBiblioteca, sgs.ErroGit) as e:
+        logger.warning('skills github: sincronizar agora falhou: %s', e)
+        flash(f'Não deu para falar com o GitHub agora: {e}', 'danger')
+        return voltar
+    partes = [f'{resumo["novas"]} nova(s)', f'{resumo["atualizadas"]} atualizada(s)',
+              f'{resumo["arquivadas"]} arquivada(s)']
+    if resumo.get('enviadas') or resumo.get('falhas'):
+        partes.append(f'{resumo.get("enviadas", 0)} enviada(s)')
+    flash('Sincronizado com o GitHub: ' + ', '.join(partes) + '.', 'success')
+    if resumo['erros'] or resumo.get('falhas'):
+        flash('Algumas skills ficaram com problema; o motivo aparece em cada uma. '
+              + '; '.join(resumo['erros'][:3]), 'warning')
+    return voltar
+
+
+@prompt_library_bp.app_context_processor
+def inject_skills_github_pedidos():
+    """Badge "Skills" na header: pedidos de publicação aguardando um admin.
+
+    Só para admin e só com o recurso ligado para o escritório da sessão (sem
+    ir ao banco nos outros casos); erro vira ``None``, nunca derruba a página.
+    """
+    law_firm_id = session.get('law_firm_id')
+    if not law_firm_id or str(session.get('user_role') or '').lower() != 'admin':
+        return {'skills_github_pedidos': None}
+    try:
+        if not sgs.ativo_para(law_firm_id):
+            return {'skills_github_pedidos': None}
+        return {'skills_github_pedidos': sgs.pedidos_pendentes(law_firm_id)}
+    except Exception:
+        db.session.rollback()
+        return {'skills_github_pedidos': None}
 
 
 @prompt_library_bp.route('/importar', methods=['POST'])

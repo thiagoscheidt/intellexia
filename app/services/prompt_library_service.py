@@ -259,12 +259,16 @@ def _sincronizado(item) -> bool:
     return skills_github_service.sincronizado(item)
 
 
-def pode_editar(item, user: User) -> bool:
+def pode_editar(item, user: User, sincronizados: set[int] | None = None) -> bool:
+    """``sincronizados``: ids das skills ligadas ao GitHub, lidos uma vez pela
+    listagem (sem ele, consulta o item — o resultado é o mesmo)."""
     if item.law_firm_id != user.law_firm_id:
         return False
     if item.owner_id == user.id:
         return True
-    if _sincronizado(item):
+    if (_sincronizado(item) if sincronizados is None else
+            (item.id in sincronizados and item.tipo == 'skill' and item.visibilidade == 'escritorio'
+             and item.arquivado_em is None)):
         # Qualquer um do escritório edita; a edição de não-admin vira pedido de aprovação.
         return True
     return item.visibilidade == 'escritorio' and _eh_admin(user)
@@ -586,7 +590,11 @@ def texto_para_ia(item, valores: dict | None = None) -> str:
     return '\n\n'.join(p for p in partes if p)
 
 
-def serializar(item, user: User, favs: set[int] | None = None, autores: dict | None = None) -> dict:
+def serializar(item, user: User, favs: set[int] | None = None, autores: dict | None = None,
+               github: dict | None = None) -> dict:
+    """``github``: o ``contexto_da_lista`` do ``skills_github_service`` (a listagem
+    o lê uma vez); sem ele, o item consulta a própria linha de sincronização."""
+    from app.services import skills_github_service as sgs  # import tardio: aquele módulo importa este
     autor = (autores or {}).get(item.owner_id) if autores is not None else item.owner
     rotulo, icone, cor = AREAS.get(item.area, AREAS['geral'])
     lista_anexos = anexos(item)
@@ -616,22 +624,27 @@ def serializar(item, user: User, favs: set[int] | None = None, autores: dict | N
         'usos': item.usos or 0,
         'comando': nome_comando(item),
         'meu': item.owner_id == user.id,
-        'pode_editar': pode_editar(item, user),
+        'pode_editar': pode_editar(item, user, github['sincronizados'] if github is not None else None),
         'favorito': item.id in (favs or set()),
         'autor': autor.name if autor else 'Ex-integrante do escritório',
         'autor_id': autor.id if autor else None,
         'autor_foto': getattr(autor, 'google_picture_url', None) if autor else None,
         'atualizado_em': item.updated_at.isoformat() + 'Z' if item.updated_at else None,
         'sistema': False,
+        # Selo, estado e pedido do Claude do escritório (GitHub); None com o recurso desligado.
+        'github': (sgs.resumo_para_tela(item, user, ligacao=github['ligacoes'].get(item.id), cfg=github['cfg'])
+                   if github is not None else sgs.resumo_para_tela(item, user)),
     }
 
 
 def listar(user: User) -> list[dict]:
+    from app.services import skills_github_service as sgs  # import tardio: aquele módulo importa este
     itens = visiveis(user).order_by(PromptLibraryItem.usos.desc(), PromptLibraryItem.id).all()
     ids_autores = {i.owner_id for i in itens if i.owner_id}
     autores = {u.id: u for u in User.query.filter(User.id.in_(ids_autores))} if ids_autores else {}
     favs = favoritos(user)
-    return [serializar(i, user, favs, autores) for i in itens]
+    github = sgs.contexto_da_lista(user.law_firm_id)
+    return [serializar(i, user, favs, autores, github) for i in itens]
 
 
 # ── comandos do IntellexIA (servidor MCP) ────────────────────────────────────

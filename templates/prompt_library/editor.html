@@ -2,6 +2,7 @@
 
 {% from "partials/page_hero.html" import page_hero %}
 {% from "prompt_library/_ferramentas.html" import modal_ferramentas %}
+{% from "prompt_library/_github.html" import bloco_editor, modais as modais_github %}
 
 {% set novo_titulo = {'prompt': 'Novo prompt', 'agente': 'Novo agente', 'skill': 'Nova skill'}.get(dados.tipo, 'Novo item') %}
 {% block title %}{{ 'Editar' if item else novo_titulo }} · Biblioteca de IA{% endblock %}
@@ -44,10 +45,14 @@
                 <span class="input-group-text font-monospace" id="plbPrefixo">/{{ prefixo_comando(vis_atual, dados.tipo) }}</span>
                 <input class="form-control font-monospace" id="plbComando" name="comando" maxlength="60"
                        value="{{ dados.comando or '' }}" placeholder="resumo_sentenca" aria-describedby="plbPrefixo plbComandoAjuda"
-                       {% if item or dados.comando %}data-editado="1"{% endif %}>
+                       {% if item or dados.comando %}data-editado="1"{% endif %}{% if github and github.sincronizada %} disabled{% endif %}>
               </div>
               <div class="form-text" id="plbComandoAjuda">
+                {% if github and github.sincronizada %}
+                <i class="bi bi-lock me-1"></i>É o nome da skill no Claude; não muda enquanto estiver publicada.
+                {% else %}
                 É como o item aparece na lista de comandos do Claude (conector IntellexIA). O começo diz de quem é (meu ou do escritório) e o tipo; o nome sai do título, e você pode trocar por um curto, fácil de lembrar. Só letras, números e “_”.
+                {% endif %}
               </div>
             </div>
             <div class="mb-3">
@@ -169,6 +174,7 @@
             <div class="small text-body-secondary mt-3">Versão {{ item.versao }}</div>
             {% endif %}
           </div></div>
+          {% if github %}{{ bloco_editor(item, github) }}{% endif %}
         </div>
       </div>
     </form>
@@ -176,6 +182,7 @@
 </div>
 
 {{ modal_ferramentas('plbEscolherFerramenta', 'inserir', ferramentas) }}
+{% if github %}{{ modais_github(item, github, diferenca, versao_do_pedido) }}{% endif %}
 <script type="application/json" id="plbMapaFerramentas">{{ mapa_ferramentas|tojson }}</script>
 <script type="application/json" id="plbIgnoradasIniciais">{{ ferramentas_ignoradas|tojson }}</script>
 {% endblock %}
