@@ -3932,7 +3932,7 @@ class PromptLibraryItem(db.Model):
     tipo = db.Column(db.String(10), nullable=False, default='prompt')            # prompt | agente | skill
     titulo = db.Column(db.String(200), nullable=False)
     slug = db.Column(db.String(80), nullable=False)
-    descricao = db.Column(db.String(1000), nullable=True)                        # "quando usar"
+    descricao = db.Column(db.String(1024), nullable=True)                        # "quando usar"
     corpo = db.Column(db.Text(16777215), nullable=False)                         # MEDIUMTEXT
     anexos_json = db.Column(db.Text(16777215), nullable=True)                    # [{"nome", "conteudo"}]
     area = db.Column(db.String(30), nullable=False, default='geral')
@@ -3968,13 +3968,58 @@ class PromptLibraryVersion(db.Model):
     law_firm_id = db.Column(db.Integer, db.ForeignKey('law_firms.id'), nullable=False, index=True)
     versao = db.Column(db.Integer, nullable=False)
     titulo = db.Column(db.String(200), nullable=False)
-    descricao = db.Column(db.String(1000), nullable=True)
+    descricao = db.Column(db.String(1024), nullable=True)
     corpo = db.Column(db.Text(16777215), nullable=False)
     anexos_json = db.Column(db.Text(16777215), nullable=True)
+    github_commit_sha = db.Column(db.String(40), nullable=True)                  # commit do GitHub que originou a versão
+    nota = db.Column(db.String(200), nullable=True)
     editado_por_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False)                          # UTC
 
     editado_por = db.relationship('User', foreign_keys=[editado_por_id], passive_deletes=True)
+
+
+class PromptLibraryGithub(db.Model):
+    """Tabela prompt_library_github - Ligação de uma skill do escritório com sua pasta no GitHub."""
+    __tablename__ = 'prompt_library_github'
+    __table_args__ = (
+        db.UniqueConstraint('law_firm_id', 'pasta', name='uq_prompt_library_github_firm_pasta'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    law_firm_id = db.Column(db.Integer, db.ForeignKey('law_firms.id'), nullable=False, index=True)
+    item_id = db.Column(db.Integer, db.ForeignKey('prompt_library_items.id', ondelete='CASCADE'),
+                        nullable=False, unique=True)
+    pasta = db.Column(db.String(64), nullable=True)                              # vazio enquanto pedido de skill nova
+    arquivos_json = db.Column(db.Text, nullable=True)
+    frontmatter_bruto = db.Column(db.Text, nullable=True)
+    commit_sha = db.Column(db.String(40), nullable=True)
+    versao_publicada = db.Column(db.Integer, nullable=True)
+    estado = db.Column(db.String(12), nullable=False, default='ok')              # ok|pendente|conflito|erro|desligado
+    mensagem = db.Column(db.String(500), nullable=True)
+    sincronizado_em = db.Column(db.DateTime, nullable=True)                      # UTC
+
+    pedido_estado = db.Column(db.String(12), nullable=False, default='nenhum')   # nenhum|aguardando|recusado|superado
+    pedido_por_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    decidido_por_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    pedido_em = db.Column(db.DateTime, nullable=True)                            # UTC
+    decidido_em = db.Column(db.DateTime, nullable=True)                          # UTC
+    motivo_recusa = db.Column(db.String(1000), nullable=True)
+
+    item = db.relationship('PromptLibraryItem', foreign_keys=[item_id], passive_deletes=True)
+
+    def __repr__(self):
+        return f'<PromptLibraryGithub item={self.item_id} pasta={self.pasta} {self.estado}>'
+
+
+class PromptLibraryGithubControle(db.Model):
+    """Tabela prompt_library_github_controle - Última rodada de sincronização por escritório."""
+    __tablename__ = 'prompt_library_github_controle'
+
+    law_firm_id = db.Column(db.Integer, db.ForeignKey('law_firms.id'), primary_key=True)
+    head = db.Column(db.String(40), nullable=True)
+    rodada_em = db.Column(db.DateTime, nullable=True)                            # UTC
+    mensagem = db.Column(db.String(500), nullable=True)
 
 
 class PromptLibraryFavorite(db.Model):
