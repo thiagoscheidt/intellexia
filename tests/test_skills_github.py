@@ -1760,6 +1760,44 @@ def test_tela(tmp, firm, us):
         _restaurar_ambiente(anterior)
 
 
+# ── seção 9: conector MCP sem duplicar a skill ───────────────────────────────
+
+def test_conector(tmp, firm, us):
+    print('\n== Conector MCP: skill sincronizada não vira comando ==')
+    from main import app
+    from mcp_server import prompt_library as pl
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+
+    claims = {'user_id': us['lawyer'].id, 'law_firm_id': firm.id}
+    solto = svc.criar(us['admin'], {'titulo': 'Prompt solto', 'corpo': 'texto {{x}}',
+                                    'visibilidade': 'escritorio', 'tipo': 'prompt'})
+    nome_solto = svc.nome_comando(solto)
+
+    (tmp / 'r9').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r9')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r9' / 'local')
+    try:
+        os.environ.pop('SKILLS_GIT_REMOTE')
+        nomes = {p.name for p in pl._prompts_do_usuario(app, claims)}
+        check('recurso desligado: lista o prompt solto', nome_solto in nomes, str(nomes))
+        os.environ['SKILLS_GIT_REMOTE'] = str(remoto)
+        sgs.trazer()
+        nomes = {p.name for p in pl._prompts_do_usuario(app, claims)}
+        check('skill sincronizada fora do prompts/list', 'escritorio_skill_fap_juris' not in nomes, str(nomes))
+        check('prompt não sincronizado continua listado', nome_solto in nomes, str(nomes))
+        check('prompts/get da skill sincronizada: como nome inexistente',
+              pl._renderizar(app, claims, 'escritorio_skill_fap_juris', {}) is None
+              and pl._renderizar(app, claims, 'escritorio_skill_inexistente', {}) is None)
+        check('prompts/get do prompt solto responde', pl._renderizar(app, claims, nome_solto, {'x': '1'}) is not None)
+        check('item_por_comando ainda acha a skill',
+              svc.item_por_comando(us['lawyer'], 'escritorio_skill_fap_juris') is not None)
+        check('biblioteca_prompts (visiveis) ainda traz a skill',
+              any(i.slug == 'fap_juris' for i in svc.visiveis(us['lawyer']).all()))
+    finally:
+        _restaurar_ambiente(anterior)
+
+
 def main():
     test_formato()
     tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
@@ -1779,6 +1817,8 @@ def main():
                 test_arquivos(tmp, firm, us)
                 firm, us = _setup_db()
                 test_tela(tmp, firm, us)
+                firm, us = _setup_db()
+                test_conector(tmp, firm, us)
             finally:
                 _cleanup_db()
     finally:

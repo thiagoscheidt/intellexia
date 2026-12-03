@@ -46,13 +46,27 @@ def _usuario(claims: dict):
     return user
 
 
+def _sincronizados(law_firm_id: int) -> set[int]:
+    """Skills que já chegam ao Claude pelo plugin do GitHub: não viram comando aqui.
+
+    Uma consulta por chamada; recurso desligado = ninguém é escondido."""
+    from app.services import skills_github_service as sgs
+
+    if not sgs.ativo_para(law_firm_id):
+        return set()
+    return sgs.ids_sincronizados(law_firm_id)
+
+
 def _prompts_do_usuario(app, claims: dict) -> list[Prompt]:
     with app.app_context():
         user = _usuario(claims)
         if user is None:
             return []
         saida = []
+        sincronizados = _sincronizados(user.law_firm_id)
         for item in svc.visiveis(user).order_by(svc.PromptLibraryItem.id).all():
+            if item.id in sincronizados:
+                continue
             descricao = item.titulo + (f" — {item.descricao}" if item.descricao else "")
             if item.visibilidade == "escritorio":
                 descricao += " (Biblioteca do escritório)"
@@ -74,7 +88,7 @@ def _renderizar(app, claims: dict, nome: str, argumentos: dict | None) -> Prompt
         if user is None:
             return None
         item = svc.item_por_comando(user, nome)
-        if item is None:
+        if item is None or item.id in _sincronizados(user.law_firm_id):
             return None
         texto = svc.texto_para_ia(item, argumentos)
         svc.registrar_uso(item)
