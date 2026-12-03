@@ -119,7 +119,10 @@
 
 {% macro modais(item, g, diferenca, versao_do_pedido) %}
 {% if g.pode_publicar %}
-<form id="plbPublicar" method="post" action="{{ url_for('prompt_library.publicar', item_id=item.id) }}" class="d-none"></form>
+<form id="plbPublicar" method="post" action="{{ url_for('prompt_library.publicar', item_id=item.id) }}" class="d-none">
+  {# A versão na tela: a publicação direta do admin recusa se o item mudou depois. #}
+  <input type="hidden" name="versao" value="{{ g.versao_atual }}">
+</form>
 {% endif %}
 {% if g.pode_aprovar and diferenca is not none %}
 <div class="modal fade" id="plbAprovar" tabindex="-1" aria-labelledby="plbAprovarTitulo" aria-hidden="true">

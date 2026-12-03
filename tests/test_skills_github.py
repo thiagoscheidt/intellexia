@@ -144,7 +144,7 @@ def test_git_robustez(tmp):
 # ── seção 4: trazer do GitHub (banco) ───────────────────────────────────────
 
 CNPJ_TESTE = '00000000002233'
-EMAIL_DANIELLA = 'daniella@advrodriguez.com.br'
+EMAIL_DANIELLA = 'daniella__test_skills_github@example.com'
 _VARS = ('SKILLS_GIT_REMOTE', 'SKILLS_GIT_LAW_FIRM_ID', 'SKILLS_GIT_DIR', 'SKILLS_GIT_ENVIAR',
          'SKILLS_GIT_BRANCH', 'SKILLS_GIT_PATH')
 
@@ -492,7 +492,7 @@ def test_enviar(tmp, firm, us):
     os.environ['SKILLS_GIT_ENVIAR'] = 'true'
     try:
         cfg = sgs.configuracao()
-        check('trava ao lado da cópia', sgs._caminho_trava(cfg) == tmp / 'r5' / '.skills_github.lock',
+        check('trava na pasta das cópias', sgs._caminho_trava(cfg) == tmp / 'r5' / 'local' / '.skills_github.lock',
               str(sgs._caminho_trava(cfg)))
         sgs.trazer()
         n0 = fx.contar_commits(remoto)
@@ -1798,6 +1798,592 @@ def test_conector(tmp, firm, us):
         _restaurar_ambiente(anterior)
 
 
+# ── seção 10: revisão final (salvar pelo navegador, robustez, envio retomado) ─
+
+def _clientes(app, firm):
+    def cliente(user):
+        c = app.test_client()
+        with c.session_transaction() as sess:
+            sess.clear()
+            sess['user_id'] = user.id
+            sess['law_firm_id'] = firm.id
+            sess['user_role'] = user.role
+            sess['user_name'] = user.name
+        return c
+
+    def flashes(c, categoria=None):
+        with c.session_transaction() as sess:
+            lista = sess.pop('_flashes', [])
+        return [m for cat, m in lista if categoria is None or cat == categoria]
+
+    return cliente, flashes
+
+
+def _parser_descarta_1a_quebra() -> bool:
+    """O ``html.parser`` desta versão do Python já descarta a quebra de linha
+    logo depois de ``<textarea>``, como o navegador?"""
+    from html.parser import HTMLParser
+
+    class P(HTMLParser):
+        texto = ''
+
+        def handle_data(self, data):
+            self.texto += data
+    p = P()
+    p.feed('<textarea>\nx</textarea>')
+    p.close()
+    return p.texto == 'x'
+
+
+def _formulario_como_navegador(html: str, form_id: str) -> list[tuple[str, str]]:
+    """Os pares que o navegador manda ao enviar o formulário ``form_id``: campos
+    habilitados, checkbox/radio marcados, ``<select>`` na opção escolhida e
+    ``<textarea>`` sem a quebra de linha inicial (regra do HTML) e com as quebras
+    de linha em CRLF (como todo navegador manda)."""
+    from html.parser import HTMLParser
+    descartar = not _parser_descarta_1a_quebra()
+
+    class Form(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.dentro, self.pares, self.textarea, self.select = False, [], None, None
+            self.modelos = 0  # dentro de <template>: inerte, o navegador não envia
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == 'form':
+                self.dentro = a.get('id') == form_id
+                return
+            if tag == 'template':
+                self.modelos += 1
+                return
+            if not self.dentro or self.modelos or 'disabled' in a or a.get('form') not in (None, form_id):
+                return
+            nome = a.get('name')
+            if tag == 'input' and nome:
+                tipo = (a.get('type') or 'text').lower()
+                if tipo in ('submit', 'button', 'file', 'reset'):
+                    return
+                if tipo in ('checkbox', 'radio') and 'checked' not in a:
+                    return
+                self.pares.append((nome, a.get('value') or ('on' if tipo in ('checkbox', 'radio') else '')))
+            elif tag == 'textarea' and nome:
+                self.textarea = [nome, '']
+            elif tag == 'select' and nome:
+                self.select = [nome, None, None]
+            elif tag == 'option' and self.select is not None:
+                if self.select[2] is None:
+                    self.select[2] = a.get('value')
+                if 'selected' in a:
+                    self.select[1] = a.get('value')
+
+        def handle_endtag(self, tag):
+            if tag == 'form':
+                self.dentro = False
+            elif tag == 'template':
+                self.modelos -= 1
+            elif tag == 'textarea' and self.textarea is not None:
+                nome, valor = self.textarea
+                if descartar and valor.startswith('\n'):
+                    valor = valor[1:]
+                self.pares.append((nome, valor.replace('\n', '\r\n')))
+                self.textarea = None
+            elif tag == 'select' and self.select is not None:
+                nome, escolhido, primeiro = self.select
+                self.pares.append((nome, escolhido if escolhido is not None else primeiro or ''))
+                self.select = None
+
+        def handle_data(self, data):
+            if self.textarea is not None:
+                self.textarea[1] += data
+
+    f = Form()
+    f.feed(html)
+    f.close()
+    return f.pares
+
+
+def test_salvar_pelo_navegador(tmp, firm, us):
+    print('\n== Salvar pelo navegador sem mexer: nada muda ==')
+    from werkzeug.datastructures import MultiDict
+    from app.models import db, PromptLibraryGithub, PromptLibraryItem, PromptLibraryVersion
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+    from main import app
+
+    cliente, flashes = _clientes(app, firm)
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def n_versoes():
+        return PromptLibraryVersion.query.filter_by(law_firm_id=firm.id).count()
+
+    # Normalização no serviço (vale para tela, MCP e restaurar).
+    v = svc._validar({'titulo': 'T', 'corpo': 'a\r\nb\rc\n', 'anexos': [{'nome': 'x.md', 'conteudo': '1\r\n2\r'}]})
+    check('CRLF e CR viram LF no corpo e nos anexos', v['corpo'] == 'a\nb\nc\n'
+          and v['anexos'][0]['conteudo'] == '1\n2\n', repr(v))
+    texto = '\nLinha 1\r\n\r\nLinha 2\n'
+    sem_cr = svc._validar({'titulo': 'T', 'corpo': texto})['corpo']
+    check('normalizar não mexe em mais nada', sem_cr == '\nLinha 1\n\nLinha 2\n', repr(sem_cr))
+
+    (tmp / 'r10').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r10')
+    notas = '\n# Notas\n\nLinha 1\nLinha 2 com <tag> & "aspas"\n'
+    fx.commit_externo(remoto, {f'{fx.RAIZ}/fap-juris/referencias/notas.md': notas.encode()}, 'notas')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r10' / 'local')
+    os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+    try:
+        sgs.trazer()
+        fap = item('fap_juris')
+        corpo, anexos_antes = fap.corpo, svc.anexos(fap)
+        check('skill começa com linha em branco (como as reais)', corpo.startswith('\n'), repr(corpo[:10]))
+        ca, cl = cliente(us['admin']), cliente(us['lawyer'])
+
+        for nome, c, user in (('admin', ca, us['admin']), ('lawyer', cl, us['lawyer'])):
+            html = c.get(f'/prompts/{fap.id}/editar').get_data(as_text=True)
+            pares = _formulario_como_navegador(html, 'plbEditor')
+            corpo_form = dict(pares).get('corpo', '')
+            check(f'{nome}: o corpo do formulário é o do item (linha em branco inicial mantida)',
+                  corpo_form.replace('\r\n', '\n') == corpo, repr(corpo_form[:30]))
+            anexos_form = [p[1].replace('\r\n', '\n') for p in pares if p[0] == 'anexo_conteudo']
+            check(f'{nome}: anexos do formulário iguais aos do item',
+                  anexos_form == [a['conteudo'] for a in anexos_antes], repr(anexos_form))
+            check(f'{nome}: o navegador manda CRLF', '\r\n' in corpo_form)
+            n_commits, n_v = fx.contar_commits(remoto), n_versoes()
+            r = c.post(f'/prompts/{fap.id}/editar', data=MultiDict(pares))
+            check(f'{nome}: salvar sem mexer redireciona', r.status_code == 302, str(r.status_code))
+            flashes(c)
+            fap = item('fap_juris')
+            lg = PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, item_id=fap.id).first()
+            check(f'{nome}: nenhum commit no GitHub', fx.contar_commits(remoto) == n_commits)
+            check(f'{nome}: nenhuma versão nova', n_versoes() == n_v and fap.versao == 1, f'{fap.versao}')
+            check(f'{nome}: texto e anexos byte a byte', fap.corpo == corpo and svc.anexos(fap) == anexos_antes)
+            check(f'{nome}: nenhum pedido aberto', lg.pedido_estado == 'nenhum' and lg.estado == 'ok',
+                  f'{lg.pedido_estado} {lg.estado}')
+        check('SKILL.md no GitHub intacto', fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md')
+              == fx.SKILL_FAP_JURIS.encode())
+
+        # Uma edição de verdade pelo navegador: o resto do arquivo continua em LF.
+        html = ca.get(f'/prompts/{fap.id}/editar').get_data(as_text=True)
+        pares = [(k, v.replace('Texto.', 'Texto editado.') if k == 'corpo' else v)
+                 for k, v in _formulario_como_navegador(html, 'plbEditor')]
+        ca.post(f'/prompts/{fap.id}/editar', data=MultiDict(pares))
+        enviado = fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md') or b''
+        check('edição pelo navegador: SKILL.md sem CR e com a linha em branco depois do frontmatter',
+              b'\r' not in enviado and b'---\n\n# FAP Juris' in enviado and b'Texto editado.' in enviado,
+              repr(enviado[:120]))
+        check('edição só no SKILL.md: anexo não reescrito',
+              fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/referencias/notas.md') == notas.encode())
+
+        # Arquivo com CRLF no GitHub: sem edição, nada é reescrito.
+        crlf = fx.SKILL_FAP_JURIS.replace('\n', '\r\n').replace('Texto.', 'Texto editado.')
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/fap-juris/SKILL.md': crlf.encode()}, 'crlf')
+        sgs.trazer()
+        fap = item('fap_juris')
+        n_commits = fx.contar_commits(remoto)
+        check('GitHub com CRLF: reenvio sem edição não faz commit', sgs.enviar(fap, us['admin']) == 'ok'
+              and fx.contar_commits(remoto) == n_commits)
+    finally:
+        _restaurar_ambiente(anterior)
+
+
+def test_robustez_do_trazer(tmp, firm, us):
+    print('\n== Trazer: uma pasta ruim não para a rodada; nada é arquivado em massa ==')
+    from sqlalchemy.exc import DataError
+    from app.models import db, PromptLibraryGithub, PromptLibraryGithubControle, PromptLibraryItem
+    from app.services import skills_github_service as sgs
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def ligacao(pasta):
+        return PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, pasta=pasta).first()
+
+    def controle():
+        db.session.expire_all()
+        return db.session.get(PromptLibraryGithubControle, firm.id)
+
+    def skill_md(nome, texto='Texto'):
+        return f'---\nname: {nome}\ndescription: {nome}\n---\n\n# {nome}\n\n{texto}\n'.encode()
+
+    (tmp / 'r11').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r11')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r11' / 'local')
+    try:
+        sgs.trazer()
+        longa = 'a' * 70
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/{longa}/SKILL.md': skill_md(longa),
+                                   f'{fx.RAIZ}/depois/SKILL.md': skill_md('depois'),
+                                   f'{fx.RAIZ}/bomba/SKILL.md': skill_md('bomba'),
+                                   f'{fx.RAIZ}/fap-juris/SKILL.md':
+                                       fx.SKILL_FAP_JURIS.replace('Texto.', 'Texto novo.').encode()}, 'várias')
+        original = sgs._pasta_nova
+
+        def pasta_nova_com_erro(repo, cfg, commit, pasta, arquivos):
+            if pasta == 'bomba':
+                raise DataError('INSERT ...', {}, Exception('Data too long for column'))
+            return original(repo, cfg, commit, pasta, arquivos)
+        sgs._pasta_nova = pasta_nova_com_erro
+        try:
+            r = sgs.trazer()
+        except Exception as e:  # noqa: BLE001
+            r = {'erros': [f'a rodada parou: {e!r}'], 'novas': 0, 'atualizadas': 0, 'head': ''}
+        finally:
+            sgs._pasta_nova = original
+        erros = ' | '.join(r['erros'])
+        check('pasta de 70 caracteres: erro legível', f'{longa[:60]}' in erros and 'mais de 64 caracteres' in erros,
+              erros)
+        check('erro de banco numa pasta: só ela', 'bomba' in erros and 'DataError' in erros
+              and 'Data too long' not in erros, erros)
+        check('as outras pastas sincronizam', item('depois') is not None and 'Texto novo.' in item('fap_juris').corpo
+              and r['novas'] == 1 and r['atualizadas'] == 1, str(r))
+        check('controle avança o head', controle().head == r['head'] and 'bomba' in (controle().mensagem or ''))
+        r = sgs.trazer()
+        check('rodada seguinte tenta a pasta de novo (sem o erro injetado)',
+              item('bomba') is not None and not any('bomba' in e for e in r['erros']), str(r['erros']))
+
+        # Erro ao arquivar uma pasta que sumiu: as outras seguem.
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/depois/SKILL.md': None,
+                                   f'{fx.RAIZ}/fap-juris/SKILL.md':
+                                       fx.SKILL_FAP_JURIS.replace('Texto.', 'Texto de novo.').encode()}, 'some depois')
+        original_sumiu = sgs._pasta_sumiu
+
+        def sumiu_com_erro(lg):
+            raise DataError('DELETE ...', {}, Exception('deadlock'))
+        sgs._pasta_sumiu = sumiu_com_erro
+        try:
+            r = sgs.trazer()
+        except Exception as e:  # noqa: BLE001
+            r = {'erros': [f'a rodada parou: {e!r}'], 'arquivadas': 0}
+        finally:
+            sgs._pasta_sumiu = original_sumiu
+        check('erro ao arquivar: registrado, nada arquivado', r['arquivadas'] == 0 and ligacao('depois') is not None
+              and any('depois' in e and 'arquivar' in e for e in r['erros']), str(r['erros']))
+        check('erro ao arquivar: as outras pastas seguem', 'Texto de novo.' in item('fap_juris').corpo)
+        r = sgs.trazer()
+        check('rodada seguinte arquiva', r['arquivadas'] == 1 and ligacao('depois') is None, str(r))
+
+        # SKILLS_GIT_PATH errado: nada é arquivado.
+        fx.commit_externo(remoto, {f'{fx.RAIZ}/{longa}/SKILL.md': None}, 'tira a pasta longa')
+        ligadas = len(sgs.ids_sincronizados(firm.id))
+        os.environ['SKILLS_GIT_PATH'] = 'plugins/intellexia/skils'
+        try:
+            r = sgs.trazer()
+        finally:
+            os.environ['SKILLS_GIT_PATH'] = fx.RAIZ
+        check('pasta das skills inexistente: nada arquivado', r['arquivadas'] == 0
+              and len(sgs.ids_sincronizados(firm.id)) == ligadas, str(r))
+        check('pasta das skills inexistente: erro no controle', 'não encontrada no GitHub — nada foi arquivado'
+              in (controle().mensagem or ''), controle().mensagem)
+        r = sgs.trazer()
+        check('caminho certo de novo: sem erro', not r['erros'] and not controle().mensagem, str(r))
+
+        # Mais da metade some de uma vez: nada é arquivado.
+        pastas = sorted(lg.pasta for lg in PromptLibraryGithub.query.filter(
+            PromptLibraryGithub.law_firm_id == firm.id, PromptLibraryGithub.pasta.isnot(None)))
+        metade_mais_um = pastas[:len(pastas) // 2 + 1]
+        apagar = {}
+        for p in metade_mais_um:
+            for c in sgs._repositorio(sgs.configuracao()).arquivos(r['head'], f'{fx.RAIZ}/{p}'):
+                apagar[f'{fx.RAIZ}/{p}/{c}'] = None
+        fx.commit_externo(remoto, apagar, 'some a maioria')
+        r = sgs.trazer()
+        check('mais da metade sumiu: nada arquivado', r['arquivadas'] == 0
+              and len(sgs.ids_sincronizados(firm.id)) == len(pastas), f'{r} {pastas}')
+        check('mais da metade sumiu: erro no controle', 'sumiram do GitHub de uma vez' in (controle().mensagem or ''),
+              controle().mensagem)
+    finally:
+        _restaurar_ambiente(anterior)
+
+
+def test_envio_retomado(tmp, firm, us):
+    print('\n== Envio: retomado pelo cron, prazo da tela, ordem das travas, versão do publicar ==')
+    import re
+    import time
+    from sqlalchemy import event
+    from app.models import db, PromptLibraryGithub, PromptLibraryItem
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+    from main import app
+
+    cliente, flashes = _clientes(app, firm)
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def ligacao_do(item_id):
+        db.session.expire_all()
+        return PromptLibraryGithub.query.filter_by(law_firm_id=firm.id, item_id=item_id).first()
+
+    def mais(slug, texto, user=None):
+        it = item(slug)
+        return svc.editar(it, user or us['admin'], {'corpo': it.corpo + texto})
+
+    (tmp / 'r12').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r12')
+    plugin = 'plugins/intellexia/.claude-plugin/plugin.json'
+    anterior = _ambiente(remoto, firm.id, tmp / 'r12' / 'local')
+    os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+    try:
+        sgs.trazer()
+        fap_id = item('fap_juris').id
+
+        # M8 caso 1: plugin.json sem versão (problema do GitHub fora da pasta).
+        fx.commit_externo(remoto, {plugin: b'{\n  "name": "intellexia"\n}\n'}, 'plugin sem versão')
+        n = fx.contar_commits(remoto)
+        fap = mais('fap_juris', 'Edição A.\n')
+        lg = ligacao_do(fap_id)
+        check('plugin.json sem versão: erro do GitHub, nada enviado', fx.contar_commits(remoto) == n
+              and sgs.ERRO_DO_GITHUB in (lg.mensagem or '') and lg.versao_publicada < fap.versao,
+              f'{lg.estado} {lg.mensagem}')
+        sgs.trazer()
+        lg = ligacao_do(fap_id)
+        check('trazer limpa o erro e deixa a edição pendente (não ok)', lg.estado == 'pendente'
+              and sgs.ERRO_DO_GITHUB not in (lg.mensagem or ''), f'{lg.estado} {lg.mensagem}')
+        fx.commit_externo(remoto, {plugin: fx.PLUGIN_JSON.encode()}, 'plugin consertado')
+        sgs.enviar_pendentes()
+        lg = ligacao_do(fap_id)
+        check('cron reenvia a edição', lg.estado == 'ok' and lg.versao_publicada == item('fap_juris').versao
+              and b'Edi\xc3\xa7\xc3\xa3o A.' in (fx.ler_remoto(remoto, f'{fx.RAIZ}/fap-juris/SKILL.md') or b''),
+              f'{lg.estado} {lg.mensagem}')
+
+        # Falha nossa no envio: pendente, sem o prefixo do GitHub (o trazer não a apagaria).
+        original = sgs.fmt.subir_versao_skill
+
+        def quebra(*a, **k):
+            raise ValueError('falha local')
+        sgs.fmt.subir_versao_skill = quebra
+        try:
+            mais('fap_juris', 'Edição B.\n')
+        finally:
+            sgs.fmt.subir_versao_skill = original
+        lg = ligacao_do(fap_id)
+        check('falha local: pendente, sem o prefixo do GitHub', lg.estado == 'pendente'
+              and sgs.ERRO_DO_GITHUB not in (lg.mensagem or ''), f'{lg.estado} {lg.mensagem}')
+        sgs.enviar_pendentes()
+        check('falha local: o cron reenvia', ligacao_do(fap_id).estado == 'ok'
+              and ligacao_do(fap_id).versao_publicada == item('fap_juris').versao)
+
+        # M8 caso 2: salvo com o envio desligado; ligado, o cron envia.
+        os.environ['SKILLS_GIT_ENVIAR'] = 'false'
+        mais('organizacao_da_inicial', 'Edição em hml.\n')
+        org_id = item('organizacao_da_inicial').id
+        check('envio desligado: linha desligado', ligacao_do(org_id).estado == 'desligado')
+        os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+        check('ligado o envio, o desligado conta como pendente', sgs.envios_pendentes(firm.id) >= 1)
+        n = fx.contar_commits(remoto)
+        sgs.enviar_pendentes()
+        lg = ligacao_do(org_id)
+        check('ligado o envio, o cron publica o que ficou desligado', lg.estado == 'ok'
+              and lg.versao_publicada == item('organizacao_da_inicial').versao and fx.contar_commits(remoto) == n + 1,
+              f'{lg.estado} {lg.mensagem}')
+
+        # M2: prazo total da tela.
+        repo = sgs._repositorio(sgs.configuracao(), 15, prazo=time.monotonic() - 1)
+        check('prazo vencido: cada chamada ainda tem o mínimo', repo._tempo_limite() == gc.TEMPO_MINIMO)
+        repo = sgs._repositorio(sgs.configuracao(), 15, prazo=time.monotonic() + 8)
+        check('prazo corta o tempo-limite da chamada', 7 <= repo._tempo_limite() <= 8, str(repo._tempo_limite()))
+        check('sem prazo: tempo-limite da chamada', sgs._repositorio(sgs.configuracao(), 60)._tempo_limite() == 60)
+        falso = tmp / 'r12' / 'ssh_lento.sh'
+        falso.write_text('#!/bin/sh\nsleep 30\n')
+        falso.chmod(0o755)
+        antes_ssh = os.environ.get('GIT_SSH_COMMAND')
+        os.environ['GIT_SSH_COMMAND'] = str(falso)
+        try:
+            lento = gc.RepositorioSkills('ssh://git@exemplo.invalido/x.git', 'main', tmp / 'r12' / 'lento.git',
+                                         timeout=30, prazo=time.monotonic() + 1)
+            t0 = time.time()
+            levantou = _levanta(gc.ErroGit, lento.atualizar)
+            dt = time.time() - t0
+        finally:
+            if antes_ssh is None:
+                os.environ.pop('GIT_SSH_COMMAND', None)
+            else:
+                os.environ['GIT_SSH_COMMAND'] = antes_ssh
+        check('chamada lenta cortada pelo prazo, não pelo tempo-limite', levantou and dt < 8, f'{dt:.1f}s')
+
+        tentativas = []
+        original_tentar = sgs._tentar_envio
+
+        def recusado_devagar(*a, **k):
+            tentativas.append(time.monotonic())
+            time.sleep(0.4)
+            raise gc.PushRecusado('non-fast-forward')
+        sgs._tentar_envio = recusado_devagar
+        try:
+            estado = sgs.enviar(item('fap_juris'), us['admin'], prazo=0.5)
+            n_tela = len(tentativas)
+            msg_tela = ligacao_do(fap_id).mensagem or ''
+            tentativas.clear()
+            estado_cron = sgs.enviar(item('fap_juris'), us['admin'], prazo=None)
+            n_cron = len(tentativas)
+        finally:
+            sgs._tentar_envio = original_tentar
+        check('tela: vencido o prazo, sem nova tentativa', estado == 'pendente' and n_tela == 2
+              and 'tempo' in msg_tela, f'{estado} {n_tela} {msg_tela}')
+        check('cron: todas as tentativas', estado_cron == 'pendente' and n_cron == sgs.TENTATIVAS_PUSH, str(n_cron))
+        sgs.enviar_pendentes()
+
+        # M11 + M1: publicar uma skill nova direto (admin).
+        ca = cliente(us['admin'])
+        nova = svc.criar(us['admin'], {'titulo': 'Triagem', 'comando': 'triagem', 'descricao': 'Quando triar',
+                                       'corpo': '# Triagem\n\nVersão 0.1 · 01/12/2026\n\nTexto.\n', 'tipo': 'skill',
+                                       'visibilidade': 'escritorio'}, True)
+        html = ca.get(f'/prompts/{nova.id}/editar').get_data(as_text=True)
+        m = re.search(r'<form id="plbPublicar"[^>]*>(.*?)</form>', html, re.S)
+        vista = re.search(r'name="versao" value="(\d+)"', m.group(1) if m else '')
+        check('formulário de publicar leva a versão exibida', vista is not None and int(vista.group(1)) == nova.versao)
+        svc.editar(item('triagem'), us['admin'], {'corpo': item('triagem').corpo + 'Depois.\n'})
+        n = fx.contar_commits(remoto)
+        ca.post(f'/prompts/{nova.id}/publicar', data={'versao': vista.group(1) if vista else '1'})
+        check('publicar com versão velha: recusado, nada enviado', fx.contar_commits(remoto) == n
+              and any('mudou depois' in x for x in flashes(ca, 'danger')) and ligacao_do(nova.id) is None)
+        check('serviço: versão diferente é recusada', _levanta(svc.ErroBiblioteca, sgs.pedir_publicacao,
+                                                                item('triagem'), us['admin'], 1))
+
+        sqls = []
+
+        def guardar(conn, cursor, statement, params, context, executemany):
+            sqls.append(' '.join(statement.split()).upper())
+        event.listen(db.engine, 'before_cursor_execute', guardar)
+        try:
+            ca.post(f'/prompts/{nova.id}/publicar', data={'versao': str(item('triagem').versao)})
+        finally:
+            event.remove(db.engine, 'before_cursor_execute', guardar)
+        lg = ligacao_do(nova.id)
+        check('publicar com a versão certa: publicada', lg is not None and lg.pasta == 'triagem'
+              and fx.contar_commits(remoto) == n + 1 and bool(flashes(ca, 'success')))
+        i_item = next((i for i, q in enumerate(sqls)
+                       if q.startswith('UPDATE PROMPT_LIBRARY_ITEMS SET OWNER_ID')), None)
+        i_lig = next((i for i, q in enumerate(sqls)
+                      if q.startswith('UPDATE PROMPT_LIBRARY_GITHUB SET') and 'PASTA=' in q.replace(' ', '')), None)
+        check('publicar: trava o item antes da ligação (a ordem do salvar)',
+              i_item is not None and i_lig is not None and i_item < i_lig, f'{i_item} {i_lig}')
+    finally:
+        _restaurar_ambiente(anterior)
+
+
+def test_tela_e_script(tmp, firm, us):
+    print('\n== "Sincronizar agora", chip sem publicação e script do cron ==')
+    import contextlib
+    import importlib.util
+    import re
+    from app.models import db, PromptLibraryItem
+    from app.services import prompt_library_service as svc
+    from app.services import skills_github_service as sgs
+    from main import app
+
+    cliente, flashes = _clientes(app, firm)
+
+    def item(slug):
+        db.session.expire_all()
+        return PromptLibraryItem.query.filter_by(law_firm_id=firm.id, slug=slug).first()
+
+    def chip(html):
+        m = re.search(r'<a class="module-counter-chip"[^>]*filtro=aguardando[^>]*>.*?</a>', html, re.S)
+        return m.group(0) if m else ''
+
+    (tmp / 'r13').mkdir()
+    remoto = fx.criar_remoto(tmp / 'r13')
+    anterior = _ambiente(remoto, firm.id, tmp / 'r13' / 'local')
+    try:
+        sgs.trazer()
+        ca = cliente(us['admin'])
+
+        # M4: falha inesperada no "Sincronizar agora".
+        original = sgs.sincronizar_agora
+        for erro in (OSError('[Errno 2] No such file or directory: git'),
+                     gc.ErroGit('ssh: Could not resolve hostname github-skills: Name or service not known')):
+            def falha(*a, _e=erro, **k):
+                raise _e
+            sgs.sincronizar_agora = falha
+            try:
+                r = ca.post('/prompts/github/sincronizar')
+            finally:
+                sgs.sincronizar_agora = original
+            msgs = flashes(ca, 'danger')
+            check(f'sincronizar com {type(erro).__name__}: sem 500, mensagem genérica', r.status_code == 302
+                  and msgs == ['Não foi possível sincronizar com o GitHub agora; o detalhe ficou no log.'], str(msgs))
+            check(f'sincronizar com {type(erro).__name__}: sem detalhe do git na tela',
+                  not any('github-skills' in x or 'Errno' in x for x in msgs))
+
+        def ocupada(*a, **k):
+            raise sgs.TravaOcupada('x')
+        sgs.sincronizar_agora = ocupada
+        try:
+            ca.post('/prompts/github/sincronizar')
+        finally:
+            sgs.sincronizar_agora = original
+        check('trava ocupada: "em andamento"', any('em andamento' in x for x in flashes(ca, 'info')))
+
+        # M5: sem publicação neste ambiente, o pedido não vira chip (o filtro fica).
+        fap = item('fap_juris')
+        svc.editar(fap, us['lawyer'], {'corpo': fap.corpo + 'Do lawyer.\n'})
+        check('pedido aberto', sgs.pedidos_pendentes(firm.id) == 1)
+        html = ca.get('/prompts/?aba=escritorio').get_data(as_text=True)
+        check('ENVIAR=false: admin sem chip', not chip(html))
+        html = ca.get('/prompts/?aba=escritorio&filtro=aguardando').get_data(as_text=True)
+        check('ENVIAR=false: filtro "aguardando" continua', 'filtro: "aguardando"' in html)
+        os.environ['SKILLS_GIT_ENVIAR'] = 'true'
+        check('ENVIAR=true: admin com chip', bool(chip(ca.get('/prompts/?aba=escritorio').get_data(as_text=True))))
+        os.environ['SKILLS_GIT_ENVIAR'] = 'false'
+
+        # M13: o script usa rodada_completa.
+        caminho = Path(__file__).resolve().parent.parent / 'scripts' / 'sincronizar_skills_github.py'
+        spec = importlib.util.spec_from_file_location('sincronizar_skills_github', caminho)
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        chamadas = []
+        original_rodada = sgs.rodada_completa
+
+        def rodada(cfg=None, esperar=True, timeout=60, so_trazer=False):
+            chamadas.append((esperar, timeout, so_trazer))
+            return original_rodada(cfg, esperar=esperar, timeout=timeout, so_trazer=so_trazer)
+
+        def rodar(*args):
+            antes = sys.argv
+            sys.argv = ['sincronizar_skills_github.py', *args]
+            saida = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(saida), contextlib.redirect_stderr(saida):
+                    codigo = script.main()
+            finally:
+                sys.argv = antes
+            return codigo, saida.getvalue()
+
+        sgs.rodada_completa = rodada
+        try:
+            codigo, _ = rodar('--so-trazer')
+            check('script: rodada_completa com --so-trazer', codigo == 0 and chamadas == [(False, 60, True)],
+                  f'{codigo} {chamadas}')
+            chamadas.clear()
+            codigo, _ = rodar()
+            check('script: rodada completa', codigo == 0 and chamadas == [(False, 60, False)], f'{codigo} {chamadas}')
+
+            def ocupada2(*a, **k):
+                raise sgs.TravaOcupada('x')
+            sgs.rodada_completa = ocupada2
+            check('script: trava ocupada sai com 0', rodar()[0] == 0)
+
+            def quebra(*a, **k):
+                raise RuntimeError('quebra no script')
+            sgs.rodada_completa = quebra
+            codigo, saida = rodar()
+            check('script: erro sai com 3 e traceback', codigo == 3 and 'Traceback' in saida
+                  and 'quebra no script' in saida, saida[-300:])
+        finally:
+            sgs.rodada_completa = original_rodada
+        os.environ.pop('SKILLS_GIT_REMOTE')
+        check('script: sem configuração sai com 1', rodar()[0] == 1)
+        os.environ['SKILLS_GIT_REMOTE'] = str(remoto)
+    finally:
+        _restaurar_ambiente(anterior)
+
+
 def main():
     test_formato()
     tmp = Path(tempfile.mkdtemp(prefix='skills_git_'))
@@ -1819,6 +2405,14 @@ def main():
                 test_tela(tmp, firm, us)
                 firm, us = _setup_db()
                 test_conector(tmp, firm, us)
+                firm, us = _setup_db()
+                test_salvar_pelo_navegador(tmp, firm, us)
+                firm, us = _setup_db()
+                test_robustez_do_trazer(tmp, firm, us)
+                firm, us = _setup_db()
+                test_envio_retomado(tmp, firm, us)
+                firm, us = _setup_db()
+                test_tela_e_script(tmp, firm, us)
             finally:
                 _cleanup_db()
     finally:

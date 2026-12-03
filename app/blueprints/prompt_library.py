@@ -328,7 +328,12 @@ def publicar(item_id: int):
     user = _usuario()
     item = _item_ou_404(item_id, user)
     try:
-        estado = sgs.pedir_publicacao(item, user)
+        # A versão que estava na tela: o admin publica na hora, e só o que ele viu.
+        versao = int(request.form['versao']) if request.form.get('versao') else None
+    except ValueError:
+        versao = -1  # nunca é a versão do item: a publicação é recusada
+    try:
+        estado = sgs.pedir_publicacao(item, user, versao=versao)
     except (PermissionError, svc.ErroBiblioteca) as e:
         flash(str(e), 'danger')
         return _voltar_ao_item(item)
@@ -399,9 +404,14 @@ def sincronizar_github():
     except sgs.TravaOcupada:
         flash('Outra sincronização em andamento: tente de novo em instantes.', 'info')
         return voltar
-    except (svc.ErroBiblioteca, sgs.ErroGit) as e:
-        logger.warning('skills github: sincronizar agora falhou: %s', e)
-        flash(f'Não deu para falar com o GitHub agora: {e}', 'danger')
+    except svc.ErroBiblioteca as e:  # recurso desligado: mensagem nossa, sem detalhe do git
+        flash(str(e), 'danger')
+        return voltar
+    except Exception:  # noqa: BLE001 — git ausente, instance/ sem escrita, GitHub fora, banco
+        # O stderr do git traz apelido ssh e host: só no log.
+        db.session.rollback()
+        logger.exception('skills github: sincronizar agora falhou')
+        flash('Não foi possível sincronizar com o GitHub agora; o detalhe ficou no log.', 'danger')
         return voltar
     partes = [f'{resumo["novas"]} nova(s)', f'{resumo["atualizadas"]} atualizada(s)',
               f'{resumo["arquivadas"]} arquivada(s)']
@@ -419,14 +429,18 @@ def sincronizar_github():
 def inject_skills_github_pedidos():
     """Badge "Skills" na header: pedidos de publicação aguardando um admin.
 
-    Só para admin e só com o recurso ligado para o escritório da sessão (sem
-    ir ao banco nos outros casos); erro vira ``None``, nunca derruba a página.
+    Só para admin, só com o recurso ligado para o escritório da sessão e só no
+    ambiente que publica (sem ir ao banco nos outros casos); erro vira
+    ``None``, nunca derruba a página.
     """
     law_firm_id = session.get('law_firm_id')
     if not law_firm_id or str(session.get('user_role') or '').lower() != 'admin':
         return {'skills_github_pedidos': None}
     try:
-        if not sgs.ativo_para(law_firm_id):
+        cfg = sgs.configuracao()
+        # Sem publicação neste ambiente (hml/dev) não há como aprovar: badge de
+        # pendência sem ação possível some (o filtro "Aguardando aprovação" fica).
+        if cfg is None or cfg.law_firm_id != law_firm_id or not cfg.enviar:
             return {'skills_github_pedidos': None}
         return {'skills_github_pedidos': sgs.pedidos_pendentes(law_firm_id)}
     except Exception:

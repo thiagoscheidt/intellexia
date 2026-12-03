@@ -67,8 +67,12 @@
                   <i class="bi bi-plug me-1"></i>Inserir ferramenta do IntellexIA
                 </button>
               </div>
+              {# A quebra de linha logo depois de <textarea> é de propósito: o navegador
+                 descarta a primeira, e sem ela o texto que começa com linha em branco
+                 (todas as skills do GitHub) perderia essa linha ao salvar. #}
               <textarea class="form-control plb-corpo" id="plbCorpo" name="corpo" required
-                        placeholder="Cole aqui o texto. Para um campo a preencher na hora, escreva entre chaves duplas: {{ '{{empresa}}' }}, {{ '{{vigencia}}' }}.">{{ dados.corpo }}</textarea>
+                        placeholder="Cole aqui o texto. Para um campo a preencher na hora, escreva entre chaves duplas: {{ '{{empresa}}' }}, {{ '{{vigencia}}' }}.">
+{{ dados.corpo }}</textarea>
               <div class="form-text">
                 Campos a preencher: escreva <code>{{ '{{nome_do_campo}}' }}</code>. Quem usar preenche na hora, na tela ou no Claude.
               </div>
@@ -93,7 +97,8 @@
                   <input class="form-control form-control-sm" name="anexo_nome" value="{{ a.nome }}" placeholder="nome do arquivo (ex.: checklist.md)" maxlength="200">
                   <button type="button" class="btn btn-sm btn-outline-danger" data-remover-anexo aria-label="Remover anexo"><i class="bi bi-trash"></i></button>
                 </div>
-                <textarea class="form-control" name="anexo_conteudo" rows="5">{{ a.conteudo }}</textarea>
+                <textarea class="form-control" name="anexo_conteudo" rows="5">
+{{ a.conteudo }}</textarea>
               </div>
               {% endfor %}
             </div>

@@ -201,6 +201,13 @@ def _caminho_de_anexo_valido(nome: str) -> bool:
             and not any(p in ('', '.', '..', '.git') for p in partes))
 
 
+def _quebras_unix(texto: str) -> str:
+    r"""``\r\n`` e ``\r`` sozinho viram ``\n``. O navegador manda o texto de todo
+    ``<textarea>`` com CRLF; sem isso, salvar sem mexer viraria versão nova (e,
+    numa skill sincronizada, um commit reescrevendo todos os arquivos)."""
+    return texto.replace('\r\n', '\n').replace('\r', '\n')
+
+
 def _limpar_anexos(brutos, manter_caminho: bool = False) -> list[dict]:
     """Anexos validados. ``manter_caminho`` (skill sincronizada com o GitHub)
     guarda o caminho relativo (``teses/trajeto.md``); o resto fica com o basename."""
@@ -215,7 +222,7 @@ def _limpar_anexos(brutos, manter_caminho: bool = False) -> list[dict]:
                 raise ErroBiblioteca(f'Nome de anexo inválido: "{nome}".')
         else:
             nome = os.path.basename(bruto).strip()[:200]
-        conteudo = str((a or {}).get('conteudo') or '')
+        conteudo = _quebras_unix(str((a or {}).get('conteudo') or ''))
         if not nome and not conteudo.strip():
             continue
         if not nome:
@@ -313,7 +320,7 @@ def _validar(dados: dict, atual=None, manter_caminho: bool = False) -> dict:
         return str(valor if valor is not None else '').strip()
 
     titulo = texto('titulo')
-    corpo = str(dados.get('corpo', atual.corpo if atual else '') or '')
+    corpo = _quebras_unix(str(dados.get('corpo', atual.corpo if atual else '') or ''))
     if not titulo:
         raise ErroBiblioteca('Dê um título.')
     if len(titulo) > MAX_TITULO:
@@ -447,8 +454,10 @@ def _depois_de_salvar(item, user: User, versao: int):
 
 
 def _conteudo_mudou(item, v: dict) -> bool:
+    # O item gravado antes da normalização pode ter CRLF: só a quebra de linha não é mudança.
+    anexos_item = [{**a, 'conteudo': _quebras_unix(str(a.get('conteudo') or ''))} for a in anexos(item)]
     return (v['titulo'] != item.titulo or (v['descricao'] or None) != (item.descricao or None)
-            or v['corpo'] != item.corpo or v['anexos'] != anexos(item))
+            or v['corpo'] != _quebras_unix(item.corpo or '') or v['anexos'] != anexos_item)
 
 
 def _mudar_visibilidade(item, visibilidade: str) -> None:

@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 MODO_PADRAO = '100644'
@@ -22,6 +23,9 @@ _SEM_ACESSO = (
     'returned error: 401',
 )
 _RECUSADO = ('non-fast-forward', '(fetch first)')
+# Com prazo total vencido, cada chamada ainda tem este mínimo: um comando local
+# (update-ref depois do push) nunca é cortado antes de começar.
+TEMPO_MINIMO = 3
 
 
 class ErroGit(Exception):
@@ -52,20 +56,31 @@ def classificar_erro(stderr: str):
 
 
 class RepositorioSkills:
-    def __init__(self, remote: str, branch: str, local: Path, timeout: int = 60):
+    def __init__(self, remote: str, branch: str, local: Path, timeout: int = 60,
+                 prazo: float | None = None):
+        """``timeout``: segundos de cada chamada ao ``git``. ``prazo``: instante
+        (``time.monotonic()``) em que tudo tem de ter acabado — numa requisição
+        da tela, várias chamadas somadas não podem passar do tempo do gunicorn."""
         self.remote = remote
         self.branch = branch
         self.local = Path(local)
         self.timeout = timeout
+        self.prazo = prazo
+
+    def _tempo_limite(self) -> float:
+        if self.prazo is None:
+            return self.timeout
+        return max(TEMPO_MINIMO, min(self.timeout, self.prazo - time.monotonic()))
 
     # -- execução ---------------------------------------------------------
     def _executar(self, cmd, env, entrada=None):
         """Roda o comando num grupo de processos próprio: no tempo-limite mata o grupo
         inteiro (ssh incluso), senão o pipe aberto por um neto travaria a leitura."""
+        limite = self._tempo_limite()
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env, start_new_session=True)
         try:
-            saida, erro = p.communicate(entrada, timeout=self.timeout)
+            saida, erro = p.communicate(entrada, timeout=limite)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -75,7 +90,7 @@ class RepositorioSkills:
                 p.communicate(timeout=5)
             except Exception:
                 pass
-            raise ErroGit(f'o GitHub não respondeu em {self.timeout} s') from None
+            raise ErroGit(f'o GitHub não respondeu em {round(limite)} s') from None
         return p.returncode, saida, erro
 
     def _ambiente(self, extra=None) -> dict:

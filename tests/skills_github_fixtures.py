@@ -15,7 +15,7 @@ GRIFO = b'print("grifo")\n'
 DOCX = b'PK\x03\x04\x14\x00\x00\x00docx'
 PLANILHA = b'PK\x03\x04\x14\x00\x00\x00xlsx'
 MODELO = 'Modelo de texto sem extensão\n'.encode()
-AUTOR_PADRAO = ('Daniella', 'daniella@advrodriguez.com.br')
+AUTOR_PADRAO = ('Daniella', 'daniella__test_skills_github@example.com')
 
 
 def _git(*args, cwd=None, env=None, entrada=None):
