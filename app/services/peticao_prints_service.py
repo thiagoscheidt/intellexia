@@ -27,6 +27,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import io
+import logging
 import os
 import re
 import tempfile
@@ -41,6 +42,10 @@ MARCA_IMAGEM = '[Texto dentro de imagem]'
 
 _RAIZ = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DIR_CACHE = os.path.join(_RAIZ, 'instance', 'prints_peticoes')
+# Reserva quando o app não pode criar a pasta do cache: em produção o app web
+# roda como www-data e ``instance/`` é do root — sem a reserva, todo print dava
+# 500 até alguém criar a pasta à mão (30/11/2026).
+DIR_CACHE_RESERVA = os.path.join(tempfile.gettempdir(), 'intellexia_prints_peticoes')
 
 # Ordem importa: o primeiro que casar dá o rótulo (laudo judicial antes do laudo
 # do INSS, que casa qualquer "laudo médico"; "Tela do FAP" antes de "CAT", que
@@ -551,9 +556,26 @@ def _juntar(imagens: list) -> tuple[bytes, str]:
     return saida.getvalue(), 'jpeg'
 
 
+def _pasta_cache(law_firm_id: int) -> str:
+    """Pasta do cache do escritório, criada se faltar; sem permissão em
+    ``instance/``, a reserva no diretório temporário."""
+    for raiz in (DIR_CACHE, DIR_CACHE_RESERVA):
+        pasta = os.path.join(raiz, str(int(law_firm_id)))
+        try:
+            os.makedirs(pasta, exist_ok=True)
+        except OSError:
+            continue
+        if os.access(pasta, os.W_OK):
+            if raiz != DIR_CACHE:
+                logging.getLogger(__name__).warning(
+                    'prints das petições: sem permissão em %s, usando %s', DIR_CACHE, raiz)
+            return pasta
+    raise PrintIndisponivel('Não foi possível gravar a imagem do print no servidor.', 503)
+
+
 def _arquivo_cache(law_firm_id: int, kb_id: int, p: PrintMd) -> str:
     assinatura = hashlib.sha1(p.legenda.encode()).hexdigest()[:10]
-    return os.path.join(DIR_CACHE, str(int(law_firm_id)), f'{int(kb_id)}_{p.ordem}_{assinatura}')
+    return os.path.join(_pasta_cache(law_firm_id), f'{int(kb_id)}_{p.ordem}_{assinatura}')
 
 
 def _no_cache(base: str) -> Optional[tuple[str, str]]:
@@ -613,7 +635,6 @@ def imagem_do_print(law_firm_id: int, kb_id: int, ordem: int, *, baixar=None) ->
             raise PrintIndisponivel(f'Não foi possível ler o PDF da petição ({type(erro).__name__}).', 409)
 
     ligados = casar(prints, figuras)
-    os.makedirs(os.path.join(DIR_CACHE, str(int(law_firm_id))), exist_ok=True)
     for p in prints:
         figura = ligados.get(p.ordem)
         if not figura:

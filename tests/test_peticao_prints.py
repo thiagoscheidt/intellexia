@@ -325,6 +325,22 @@ def test_imagem(usuarios, kb, pdf):
     except svc.PrintIndisponivel as e:
         check('print inexistente: 404', e.status == 404)
 
+    # Pasta do cache sem permissão (produção: app como www-data, instance/ do root).
+    original, reserva_original = svc.DIR_CACHE, svc.DIR_CACHE_RESERVA
+    trancada = tempfile.mkdtemp(prefix='prints_trancada_')
+    svc.DIR_CACHE = os.path.join(trancada, 'prints_peticoes')
+    svc.DIR_CACHE_RESERVA = tempfile.mkdtemp(prefix='prints_reserva_')
+    os.chmod(trancada, 0o555)
+    try:
+        caminho, _ = svc.imagem_do_print(a, kb.id, 1, baixar=baixar)
+        check('sem permissão na pasta do cache, a imagem sai pela reserva',
+              caminho.startswith(svc.DIR_CACHE_RESERVA) and os.path.isfile(caminho), caminho)
+    finally:
+        os.chmod(trancada, 0o755)
+        shutil.rmtree(trancada, ignore_errors=True)
+        shutil.rmtree(svc.DIR_CACHE_RESERVA, ignore_errors=True)
+        svc.DIR_CACHE, svc.DIR_CACHE_RESERVA = original, reserva_original
+
     c = app.test_client()
     for u, esperado in ((usuarios[0], 200), (usuarios[1], 404)):
         with c.session_transaction() as s:
