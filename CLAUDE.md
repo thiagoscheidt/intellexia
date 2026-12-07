@@ -372,10 +372,14 @@ fonte única da tela e do MCP.
   `SKILLS_GIT_LAW_FIRM_ID`. **`git` por SSH** (apelido `github-skills` no
   `~/.ssh/config`, chave `~/.ssh/github_skills_intellexia`, conta `intellexiaSC`),
   cópia em `instance/skills_github/<escritório>/`; todo acesso ao `git` no client,
-  com tempo-limite e `push` **sem force**. **Só produção envia**
+  com tempo-limite e `push` **sem force**. **Só produção envia à `main`**
   (`SKILLS_GIT_ENVIAR=true`): produção e homologação dividem servidor, usuário e
-  chave, então quem separa é a configuração — hml/dev só trazem, senão salvar
-  uma skill lá publicaria no Claude de todos. **Do GitHub vem tudo; da Biblioteca
+  chave, então quem separa é a configuração — senão salvar uma skill em hml
+  publicaria no Claude de todos (o plugin da organização lê a `main`). A
+  homologação usa o ramo próprio `homologacao` (`SKILLS_GIT_BRANCH=homologacao`)
+  e pode enviar a ele para testar o fluxo inteiro; o ramo não recebe sozinho o
+  que muda na `main` — recriá-lo a partir dela à mão quando for testar. Dev só
+  traz. **Do GitHub vem tudo; da Biblioteca
   só texto** (`SKILL.md` + anexos de texto): o texto chama funções do script, e
   texto novo com script velho é skill quebrada. Script e `.docx` são servidos da
   cópia no `commit_sha` da skill (`git show`), nunca do disco; tabela
@@ -1444,7 +1448,7 @@ SKILLS_GIT_REMOTE=git@github-skills:advrodriguez/skills-intellexia.git
 SKILLS_GIT_BRANCH=main
 SKILLS_GIT_PATH=plugins/intellexia/skills
 SKILLS_GIT_LAW_FIRM_ID=1
-SKILLS_GIT_ENVIAR=false                 # só produção liga (true); hml/dev apenas trazem
+SKILLS_GIT_ENVIAR=false                 # true só em produção (main) e em hml no ramo homologacao; dev apenas traz
 SKILLS_GIT_DIR=instance/skills_github   # cópia local do repositório (relativa ou absoluta); a trava fica dentro
 
 # INLABS / Diário Oficial da União (opcional — em branco desativa a captura)

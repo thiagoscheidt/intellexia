@@ -150,4 +150,4 @@ As skills do escritório ficam sincronizadas com o repositório do escritório n
 
 > [!ALERTA] CPF ou CNPJ válido no texto ou nos anexos **bloqueia o envio** ao GitHub (a skill continua salva aqui). Tire o dado do cliente e salve de novo.
 
-> [!INFO] Em homologação e desenvolvimento a biblioteca só **traz** as skills; salvar aqui não publica no Claude do escritório. Quem publica é só a produção.
+> [!INFO] Salvar em homologação ou desenvolvimento nunca publica no Claude do escritório. A homologação trabalha num ramo de teste do GitHub (`homologacao`), que o Claude não lê; o desenvolvimento só **traz** as skills. Quem publica é só a produção.
