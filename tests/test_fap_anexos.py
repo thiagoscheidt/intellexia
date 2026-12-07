@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from main import app
 from app.models import db, Benefit, FapCalculoItem, User, FapCalculoEstabelecimento, FapContestacaoAnexo, FapVigenciaCnpj, LawFirm
 from app.services import fap_anexos_busca_service as busca
+from app.services import fap_anexos_conteudo as conteudo
 from app.services import fap_anexos_service as svc
 from app.services import fap_calculo_client as client
 from app.services.fap_web_service import FapWebResult
@@ -150,6 +151,19 @@ def _setup():
     ])
     db.session.commit()
     return a, b
+
+
+def test_cid():
+    print('\n0. CID do HISMED')
+    sisben = ('HISTORICO DE PERICIAS MEDICAS (HISMED)\nEspecie: 91 - AUXILIO\nDiagnóstico: M545\n'
+              'Diag. Secundario: Z540\nNB: 648.526.463-2\nMarcacao exame: 17001280 02/09/2024 F419\nConclusao: 2')
+    tipo, campos = conteudo.classificar(sisben)
+    check('CID sem ponto vira M54.5; espécie e NB não viram CID',
+          tipo == 'HISMED' and campos.get('cids') == ['M54.5', 'Z54.0', 'F41.9'], campos)
+    check('com ponto continua', conteudo.cids_do_texto('Diagnostico: S82.1 e S82') == ['S82.1', 'S82'])
+    check('normalizar', [conteudo.normalizar_cid(x) for x in ('m545', 'M54.5', 'M54', 'U07', 'M5', '12345', '')]
+          == ['M54.5', 'M54.5', 'M54', None, None, None, None])
+    check('categorias', conteudo.com_categorias(['M54.5', 'M54.4', 'S82']) == ['M54.5', 'M54', 'M54.4', 'S82'])
 
 
 def test_recalculos(a):
@@ -302,6 +316,25 @@ def test_registro_e_busca(a, pasta):
     check('trecho grifado', '<mark>' in (res['itens'][0]['trecho'] or '').lower() if res['itens'] else False)
     check('NB é filtro exato', busca.pesquisar(a, '6485264632')['total'] == 2)
     check('CID', busca.pesquisar(a, cid='M54.5')['total'] == 1)
+    check('CID sem ponto (como o SISBEN grava)', busca.pesquisar(a, cid='M545')['total'] == 1)
+    check('categoria do CID acha a subcategoria', busca.pesquisar(a, cid='M54')['total'] == 1)
+    check('outra categoria não acha', busca.pesquisar(a, cid='M55')['total'] == 0
+          and busca.pesquisar(a, cid='M5')['total'] == 0)
+    if indice_no_ar:
+        res = busca.pesquisar(a, 'lombalgia', cid='M54')
+        check(f'categoria do CID no índice ({res["fonte"]})', res['total'] == 1, res)
+
+    print('\n8b. Refazer o CID dos HISMEDs já registrados')
+    hismed.campos_json = json.dumps({'especie': '91', 'paginas': 1})  # como ficou com a regra antiga
+    db.session.commit()
+    rs = svc.refazer_cids(a, log=lambda m: None)
+    db.session.refresh(hismed)
+    check('simula sem gravar', rs['mudaram'] == 1 and rs['depois_com_cid'] == 1 and 'cids' not in hismed.campos_json, rs)
+    rs = svc.refazer_cids(a, aplicar=True, log=lambda m: None)
+    db.session.refresh(hismed)
+    c = json.loads(hismed.campos_json)
+    check('grava o CID e mantém os outros campos', c.get('cids') == ['M54.5'] and c.get('paginas') == 1, c)
+    check('rodar de novo não muda nada', svc.refazer_cids(a, aplicar=True, log=lambda m: None)['mudaram'] == 0)
     check('outro escritório não vê', busca.pesquisar(_B[0], 'trajeto')['total'] == 0)
     if not indice_no_ar:
         print('  (Meilisearch fora do ar: só a busca pelo banco foi testada)')
@@ -480,6 +513,7 @@ if __name__ == '__main__':
             except Exception:
                 pass
             try:
+                test_cid()
                 test_recalculos(a)
                 for teste in (test_simulacao, test_baixar, test_arquivo_ruim, test_registro_e_busca, test_ocr, test_fila_grande, test_um_download_por_anexo, test_expirada):
                     pasta = Path(tempfile.mkdtemp(prefix='fap_anexos_test_'))

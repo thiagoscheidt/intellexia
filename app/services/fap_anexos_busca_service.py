@@ -24,7 +24,7 @@ from collections import Counter
 from typing import Iterable, Optional
 
 from app.models import db, Benefit, FapContestacaoAnexo
-from app.services.fap_anexos_conteudo import TIPOS
+from app.services.fap_anexos_conteudo import TIPOS, com_categorias, normalizar_cid
 from app.utils.cnpj import apenas_digitos
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ def _documento(a: FapContestacaoAnexo) -> dict:
         'ano_vigencia': a.ano_vigencia, 'cnpj': a.cnpj, 'cnpj_raiz': a.cnpj_raiz,
         'nb': a.nb or '', 'benefit_id': a.benefit_id, 'instancia': a.instancia,
         'elemento': a.elemento or '', 'tipo_documento': a.tipo_documento or '',
-        'cids': c.get('cids') or [], 'cat_tipo': c.get('cat_tipo') or '', 'especie': c.get('especie') or '',
+        'cids': com_categorias(c.get('cids')), 'cat_tipo': c.get('cat_tipo') or '', 'especie': c.get('especie') or '',
         'nome': a.nome or '', 'texto': (a.texto or '')[:_MAX_TEXTO_INDICE],
     }
 
@@ -295,7 +295,8 @@ def pesquisar(law_firm_id: int, termo: Optional[str] = None, *, nb=None, cnpj=No
     nb = apenas_digitos(nb) if nb else None
     cnpj = apenas_digitos(cnpj).zfill(14) if cnpj else None
     tipos = [t.upper() for t in _filtro_texto(tipo_documento)]
-    cids = [c.upper() for c in _filtro_texto(cid)]
+    # "M545" vale "M54.5"; o que não é CID segue como veio e não acha nada.
+    cids = [normalizar_cid(c) or c.upper() for c in _filtro_texto(cid)]
 
     if termo:
         filtros = [f'law_firm_id = {int(law_firm_id)}']
@@ -343,7 +344,10 @@ def pesquisar(law_firm_id: int, termo: Optional[str] = None, *, nb=None, cnpj=No
     if tipos:
         q = q.filter(FapContestacaoAnexo.tipo_documento.in_(tipos))
     for c in cids:
-        q = q.filter(FapContestacaoAnexo.campos_json.like(f'%"{c}"%'))
+        # A categoria ("M54") acha também as subcategorias ("M54.5"), como no índice.
+        q = q.filter(db.or_(FapContestacaoAnexo.campos_json.like(f'%"{c}"%'),
+                            FapContestacaoAnexo.campos_json.like(f'%"{c}.%')) if len(c) == 3
+                     else FapContestacaoAnexo.campos_json.like(f'%"{c}"%'))
     if cat_tipo:
         q = q.filter(FapContestacaoAnexo.campos_json.like(f'%"cat_tipo": "{cat_tipo.upper()}"%'))
     for palavra in termo.split():

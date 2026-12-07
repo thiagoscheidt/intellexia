@@ -22,6 +22,7 @@ Uso:
   uv run python scripts/fap_baixar_anexos.py --registrar                       # só o banco
   uv run python scripts/fap_baixar_anexos.py --deduplicar                      # cópias repetidas viram link
   uv run python scripts/fap_baixar_anexos.py --ocr --minutos 180               # digitalizados, aos poucos
+  uv run python scripts/fap_baixar_anexos.py --refazer-cids [--aplicar]        # relê o CID dos HISMEDs
 
 Variáveis (.env):
   FAP_AUTH_JSON               — sessão do portal
@@ -103,6 +104,9 @@ def main(argv=None, svc=None) -> int:
     ap.add_argument('--sem-registrar', action='store_true', help='com --baixar, não registra no banco')
     ap.add_argument('--ocr', action='store_true',
                     help='lê por OCR os PDFs digitalizados já registrados (sem ir ao portal)')
+    ap.add_argument('--refazer-cids', action='store_true',
+                    help='relê o CID dos HISMEDs já registrados (simula; grava com --aplicar)')
+    ap.add_argument('--aplicar', action='store_true', help='com --refazer-cids, grava e reindexa')
     ap.add_argument('--minutos', type=float, default=None, help='com --ocr, para depois de N minutos')
     ap.add_argument('--pasta', default=None, help='pasta de destino (padrão instance/fap_anexos/<escritório>)')
     ap.add_argument('--escritorio', type=int, default=None, help='law_firm_id (padrão: FAP_SYNC_LAW_FIRM_ID)')
@@ -127,6 +131,14 @@ def main(argv=None, svc=None) -> int:
         _log(f"  anexos distintos: {r['anexos']} · cópias trocadas por link: {r['trocados']} · "
              f"liberado: {_mb(r['bytes_liberados'])} · com tamanho diferente (ficaram): {r['tamanho_diferente']}")
         _log(f'  tempo: {time.time() - t0:.0f}s')
+        return EXIT_OK
+    if args.refazer_cids:
+        with app.app_context():
+            r = anexos.refazer_cids(law_firm_id, aplicar=args.aplicar, log=_log)
+        _log(f"HISMEDs com texto: {r['hismed']} · com CID antes: {r['antes_com_cid']} · "
+             f"depois: {r['depois_com_cid']} · mudaram: {r['mudaram']}")
+        if not args.aplicar:
+            _log('Simulação: nada foi gravado. Rode com --aplicar para gravar e reindexar.')
         return EXIT_OK
     if args.ocr:
         with app.app_context():

@@ -33,7 +33,10 @@ _REGRAS = (
     ('ESOCIAL', ('INSUMOS ESOCIAL',)),
     ('INFBEN', ('INFBEN', 'CONREV', 'INFORMACOES DO BENEFICIO')),
 )
-_CID = re.compile(r'(?<![A-Z0-9])([A-TV-Z]\d{2}(?:\.\d)?)(?![A-Z0-9])')
+# CID com ou sem ponto: o SISBEN grava "M545" ("Diagnóstico: M545"), o SABI
+# "M54.5". Sem aceitar o formato sem ponto, 82 de 140 HISMEDs com texto ficavam
+# sem CID nenhum (medido em produção, 06/12/2026).
+_CID = re.compile(r'(?<![A-Z0-9])([A-TV-Z]\d{2})(?:\.?(\d))?(?![A-Z0-9])')
 _CAT_NUMERO = re.compile(r'\b(\d{4}\.\d{6}\.\d/\d{2})\b')
 _ESPECIE = re.compile(r'ESPECIE:\s*(\d{2})\s*-')
 
@@ -66,6 +69,26 @@ def pagina_png(caminho: str, numero: int, dpi: int = 150) -> bytes:
         return doc[numero - 1].get_pixmap(dpi=dpi).tobytes('png')
 
 
+def normalizar_cid(valor) -> Optional[str]:
+    """``M545``/``m54.5`` → ``M54.5``; ``M54`` fica ``M54``. ``None`` se não é CID."""
+    m = _CID.fullmatch(_sem_acento(str(valor or '')).strip())
+    if not m:
+        return None
+    return m.group(1) + ('.' + m.group(2) if m.group(2) else '')
+
+
+def cids_do_texto(texto: str) -> list[str]:
+    """CIDs citados, normalizados (``M54.5``), na ordem em que aparecem."""
+    return list(dict.fromkeys(m.group(1) + ('.' + m.group(2) if m.group(2) else '')
+                              for m in _CID.finditer(_sem_acento(texto or ''))))
+
+
+def com_categorias(cids) -> list[str]:
+    """Os CIDs mais a categoria de cada um (``M54.5`` → também ``M54``), para
+    o filtro por ``M54`` achar a perícia de ``M54.5``."""
+    return list(dict.fromkeys(x for c in cids or [] for x in (c, c[:3])))
+
+
 def classificar(texto: Optional[str]) -> tuple[str, dict]:
     """``(tipo, campos)``. Campos só do que a regra acha com segurança."""
     t = _sem_acento(texto or '')
@@ -83,7 +106,7 @@ def classificar(texto: Optional[str]) -> tuple[str, dict]:
         campos['especie'] = especie.group(1)
     if tipo == 'HISMED':
         # A espécie (B91…) tem cara de CID; ela vem como "91 - …", sem letra.
-        cids = list(dict.fromkeys(_CID.findall(t)))
+        cids = cids_do_texto(t)
         if cids:
             campos['cids'] = cids
     if tipo == 'CAT':

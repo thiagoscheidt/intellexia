@@ -586,6 +586,44 @@ def registrar(law_firm_id: int, pasta: Path, *, ler_texto: bool = True, indexar:
     return rel
 
 
+def refazer_cids(law_firm_id: int, *, aplicar: bool = False, log: Callable[[str], None] = print) -> dict:
+    """Relê o CID dos HISMEDs já registrados pelo texto guardado (sem abrir
+    PDF nem OCR). Simula por padrão; com ``aplicar`` grava e reindexa só os
+    que mudaram. Os outros campos (páginas, ``ocr``…) ficam como estão."""
+    from app.services import fap_anexos_busca_service as busca
+    from app.services import fap_anexos_conteudo as conteudo
+
+    rel = {'hismed': 0, 'mudaram': 0, 'antes_com_cid': 0, 'depois_com_cid': 0, 'indice': None}
+    q = FapContestacaoAnexo.query.filter(FapContestacaoAnexo.law_firm_id == law_firm_id,
+                                         FapContestacaoAnexo.tipo_documento == 'HISMED',
+                                         FapContestacaoAnexo.texto_status == FapContestacaoAnexo.TEXTO_OK)
+    for linha in q.order_by(FapContestacaoAnexo.id).all():
+        rel['hismed'] += 1
+        extra = busca.campos(linha)
+        antes = extra.get('cids') or []
+        depois = conteudo.cids_do_texto(linha.texto or '')
+        rel['antes_com_cid'] += bool(antes)
+        rel['depois_com_cid'] += bool(depois)
+        if depois == antes:
+            continue
+        rel['mudaram'] += 1
+        if rel['mudaram'] <= 10:
+            log(f'  documento {linha.id}: {", ".join(antes) or "-"} → {", ".join(depois) or "-"}')
+        if aplicar:
+            if depois:
+                extra['cids'] = depois
+            else:
+                extra.pop('cids', None)
+            linha.campos_json = json.dumps(extra, ensure_ascii=False) if extra else None
+            linha.index_status = None
+    if aplicar:
+        db.session.commit()
+        rel['indice'] = busca.indexar_pendentes(law_firm_id, log=log)
+    else:
+        db.session.rollback()
+    return rel
+
+
 # ------------------------------------------------------------ OCR dos digitalizados
 
 # Ordem do OCR: o que só se acha lendo (perícia, CAT, não identificado) primeiro;
