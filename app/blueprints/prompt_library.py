@@ -496,6 +496,15 @@ def uso_json(item_id: int):
     return jsonify({'usos': (item.usos or 0)})
 
 
+def _autor_da_versao(nome: str | None, nota: str | None) -> str:
+    """Quem fez a versão: o usuário e/ou a nota da origem ("GitHub: Daniella",
+    "Pedido recusado: …"). Versão trazida do GitHub não tem usuário do IntellexIA
+    quando o e-mail do autor não bate com ninguém do escritório."""
+    if nome and nota:
+        return f'{nome} · {nota}'
+    return nome or nota or '—'
+
+
 @prompt_library_bp.route('/<int:item_id>/versoes.json')
 def versoes_json(item_id: int):
     user = _usuario()
@@ -507,7 +516,7 @@ def versoes_json(item_id: int):
         'versoes': [{
             'versao': v.versao, 'titulo': v.titulo, 'descricao': v.descricao or '', 'corpo': v.corpo,
             'anexos': [a.get('nome') for a in json.loads(v.anexos_json or '[]') if isinstance(a, dict)],
-            'autor': autores.get(v.editado_por_id, '—'),
+            'autor': _autor_da_versao(autores.get(v.editado_por_id), v.nota),
             'em': v.created_at.isoformat() + 'Z',
         } for v in svc.versoes(item)],
     })

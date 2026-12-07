@@ -11,7 +11,7 @@
         </a>
       </li>
       <li class="nav-item d-none d-md-block">
-        <span class="nav-link fw-semibold">
+        <span class="nav-link fw-semibold header-escritorio" title="{{ session.get('law_firm_name', 'Empresa') }}">
           <i class="bi bi-building me-2"></i>{{ session.get('law_firm_name', 'Empresa') }}
         </span>
       </li>
@@ -122,6 +122,19 @@
     </ul>
     <!--end::Start Navbar Links-->
     <style>
+      /* Nome do escritório numa linha só: com muitos chips ao lado ele quebrava
+         em quatro linhas e invadia o conteúdo da página. O nome inteiro fica no title. */
+      .header-escritorio {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 20rem;
+      }
+
+      @media (max-width: 1599.98px) {
+        .header-escritorio { max-width: 13rem; }
+      }
+
       /* Chips de pendência por módulo (lado esquerdo da header) */
       .module-counters {
         display: flex;
