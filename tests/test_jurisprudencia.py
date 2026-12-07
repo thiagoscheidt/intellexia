@@ -860,7 +860,53 @@ def test_placar():
     check('agente devolve só as teses da decisão, na grafia dela',
           lido['resultado_por_tese'] == [{'tese': 'TESE PLACAR X', 'resultado': 'FAVORAVEL'}], lido)
 
-    for d in (d1, d2, d3, d4, d5):
+    # PRC-28: decisão mista — a União reconheceu a X e o juízo só homologou; a Y foi julgada.
+    check('tese homologada normalizada', norm.resultado_da_tese('HOMOLOGADA') == 'homologada'
+          and norm.resultado_da_tese('homologada') == 'homologada')
+    check('tese homologada não pesa', norm.combinar_resultados(['homologada', 'desfavoravel']) == 'desfavoravel')
+    antes = buscar(original='TESE PLACAR X')
+    d6 = decisao(6, 'PARCIALMENTE FAVORAVEL', 'MERITO', [('TESE PLACAR X', 'HOMOLOGADA'), ('TESE PLACAR Y', 'DESFAVORAVEL')])
+    db.session.commit()
+    r = buscar(original='TESE PLACAR X')
+    check('decisão mista: a tese só homologada entra em "homologação", não no placar',
+          r['placar']['homologacao'] == antes['placar']['homologacao'] + 1
+          and {e['resultado']: e['n'] for e in r['exito']} == {e['resultado']: e['n'] for e in antes['exito']},
+          (r['placar'], r['exito']))
+    r = buscar(original='TESE PLACAR Y')
+    check('decisão mista: a tese julgada no mérito continua contando',
+          r['placar']['homologacao'] == 1 and any(e['resultado'] == 'desfavoravel' and e['n'] >= 1 for e in r['exito']),
+          (r['placar'], r['exito']))
+    p = jurisprudence_overview_handler(1, None, teses_catalogo=['PLACAR X DO CATALOGO'])
+    check('Claude: panorama da tese conta a mista em homologação', p['placar']['homologacao'] == 2, p['placar'])
+
+    # Releitura das mistas já na base: só a tese homologada muda.
+    d7 = decisao(7, 'FAVORAVEL', 'MERITO', [('TESE PLACAR X', 'FAVORAVEL'), ('TESE PLACAR Y', 'FAVORAVEL')])
+    d7.motivo_resultado = 'A União reconheceu o pedido quanto aos benefícios de trajeto, o que homologo.'
+    db.session.commit()
+
+    class _AgenteMista:
+        chamadas = []
+        def ler(self, *, teses, texto=None, arquivo=None, law_firm_id=None, decision_id=None):
+            self.chamadas.append(decision_id)
+            return {'tipo_julgamento': 'MERITO', 'resultado_por_tese': [
+                {'tese': 'TESE PLACAR X', 'resultado': 'HOMOLOGADA'}, {'tese': 'TESE PLACAR Y', 'resultado': 'DESFAVORAVEL'}]}
+
+    d7.texto_integral = 'Homologo o reconhecimento da União quanto ao trajeto.'
+    db.session.commit()
+    simulado = placar.preencher(1, homologacao_mista=True)
+    check('mistas: só decisões de mérito que falam em homologação', simulado['decisoes'] == 1, simulado)
+    agente = _AgenteMista()
+    feito = placar.preencher(1, gravar=True, homologacao_mista=True, agente=agente, workers=1)
+    db.session.refresh(d7)
+    check('mistas: só a tese homologada muda; a outra fica como estava',
+          d7.resultado_por_tese_json == [{'tese': 'TESE PLACAR X', 'resultado': 'homologada'},
+                                         {'tese': 'TESE PLACAR Y', 'resultado': 'favoravel'}]
+          and d7.tipo_julgamento == 'merito', d7.resultado_por_tese_json)
+    check('mistas: relatório diz quais foram ajustadas', feito['mistas'] == [{'id': d7.id, 'teses': ['TESE PLACAR X']}], feito)
+    check('mistas: rodar de novo não muda nada',
+          placar.preencher(1, gravar=True, homologacao_mista=True, agente=agente, workers=1)['mistas'] == [])
+
+    for d in (d1, d2, d3, d4, d5, d6, d7):
         db.session.delete(d)
     tese_x.catalog_theses.clear()
     db.session.delete(db.session.get(JudicialLegalThesis, 10))

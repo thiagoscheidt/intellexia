@@ -952,7 +952,12 @@ e com o catálogo `judicial_legal_theses`) e `jurisprudence_uploads`, todas com
   Duas colunas: `tipo_julgamento` (`merito`/`homologacao`/`sem_merito`; NULL =
   ainda não lida) e `resultado_por_tese_json` (`[{"tese", "resultado"}]`, a tese
   na grafia de `teses_brutas_json`, resultado `favoravel`/`parcial`/
-  `desfavoravel`/`nao_julgada`) — `database/alter_jurisprudence_decisions_add_placar_columns.py`.
+  `desfavoravel`/`homologada`/`nao_julgada`) — `database/alter_jurisprudence_decisions_add_placar_columns.py`.
+  **Decisão mista (PRC-28, 30/11/2026)**: a União reconhece uma tese, o juízo só
+  homologa e julga as outras no mérito — a decisão é `merito`, mas a tese vai
+  `homologada` e, no recorte dela, conta em `placar.homologacao`. As já lidas se
+  corrigem com `scripts/preencher_placar_jurisprudencia.py --homologacao-mista`
+  (mérito que fala em homologação; grava **só** as teses que voltarem homologadas).
   A leitura nova devolve os dois; `normalizar_registro` só os grava quando a
   fonte os traz (a planilha não traz, e reimportar não pode apagar). A conta é
   `jurisprudence_service.resultado_para_placar`, fonte única da tela ("Como tem

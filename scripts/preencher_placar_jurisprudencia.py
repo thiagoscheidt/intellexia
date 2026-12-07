@@ -11,6 +11,12 @@ Simula por padrão (só conta de onde viria o texto, sem IA); grava com --gravar
     uv run python scripts/preencher_placar_jurisprudencia.py --escritorio 1
     uv run python scripts/preencher_placar_jurisprudencia.py --escritorio 1 --gravar
     uv run python scripts/preencher_placar_jurisprudencia.py --escritorio 1 --gravar --limite 20
+
+Decisão mista (PRC-28): --homologacao-mista relê as decisões de mérito que
+falam em homologação e marca como "homologada" só a tese que a União
+reconheceu e o juízo homologou; o resultado das outras teses não muda.
+
+    uv run python scripts/preencher_placar_jurisprudencia.py --escritorio 1 --homologacao-mista --gravar
 """
 import argparse
 import sys
@@ -28,6 +34,8 @@ def main() -> int:
     parser.add_argument('--gravar', action='store_true', help='lê com a IA e grava (sem ele, só simula)')
     parser.add_argument('--limite', type=int, help='no máximo N decisões (para conferir uma amostra)')
     parser.add_argument('--refazer', action='store_true', help='relê também as que já têm placar')
+    parser.add_argument('--homologacao-mista', action='store_true',
+                        help='relê as de mérito que falam em homologação e grava só as teses homologadas')
     parser.add_argument('--pasta', action='append', type=Path,
                         help='pasta do lote de decisões em .md (padrão: instance/importacao/lote_md/decisoes)')
     parser.add_argument('--workers', type=int, default=placar.WORKERS_PADRAO)
@@ -39,9 +47,13 @@ def main() -> int:
 
     with app.app_context():
         r = placar.preencher(args.escritorio, gravar=args.gravar, limite=args.limite, refazer=args.refazer,
+                             homologacao_mista=args.homologacao_mista,
                              pastas=args.pasta, workers=args.workers, ao_progredir=progresso)
 
-    print(f"\n{r['decisoes']} decisões sem placar.")
+    if args.homologacao_mista:
+        print(f"\n{r['decisoes']} decisões de mérito que falam em homologação.")
+    else:
+        print(f"\n{r['decisoes']} decisões sem placar.")
     for origem, n in sorted(r['por_origem'].items()):
         print(f'  texto pelo {origem}: {n}')
     if r['sem_texto']:
@@ -51,7 +63,12 @@ def main() -> int:
     if not args.gravar:
         print('\nSimulação — nada lido nem gravado; rode com --gravar.')
         return 0
-    print(f"\n{r['gravadas']} gravadas, {r['teses_com_resultado']} teses com resultado.")
+    if args.homologacao_mista:
+        print(f"\n{r['gravadas']} relidas; {len(r['mistas'])} mistas, com tese só homologada:")
+        for m in r['mistas']:
+            print(f"  decisão {m['id']}: {', '.join(m['teses'])}")
+    else:
+        print(f"\n{r['gravadas']} gravadas, {r['teses_com_resultado']} teses com resultado.")
     for julgamento, n in sorted(r['julgamento'].items()):
         print(f'  {julgamento}: {n}')
     if r['falhas']:

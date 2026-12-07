@@ -655,7 +655,8 @@ JURIS_PANORAMA = (
     _o('placar', 'O que entrou na conta e o que ficou fora.',
        _b('por_tese', 'Há tese no filtro: conta o resultado daquela tese em cada decisão.'),
        _i('contadas', 'Decisões contadas.'),
-       _i('homologacao', 'Fora: só homologaram o reconhecimento da União.'),
+       _i('homologacao', 'Fora: só homologaram o reconhecimento da União (na decisão inteira ou, '
+                         'com tese no filtro, naquela tese).'),
        _i('sem_merito', 'Fora: extintas sem resolução de mérito.'),
        _i('tese_nao_julgada', 'Fora: a decisão não julgou a tese do filtro.'),
        _i('pela_decisao', 'Contadas pelo resultado da decisão inteira (ainda sem resultado por tese).'),

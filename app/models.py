@@ -5067,7 +5067,8 @@ class JurisprudenceDecision(db.Model):
     # merito | homologacao | sem_merito — NULL = ainda não lido.
     tipo_julgamento = db.Column(db.String(20), index=True)
     # [{"tese": <grafia de teses_brutas_json>, "resultado": favoravel|parcial|
-    #   desfavoravel|nao_julgada}] — resultado daquela tese para a empresa.
+    #   desfavoravel|homologada|nao_julgada}] — resultado daquela tese para a
+    #   empresa; homologada = só o reconhecimento da União (PRC-28).
     resultado_por_tese_json = db.Column(db.JSON)
 
     # Texto normalizado de todos os campos — é nele que a busca procura.

@@ -94,9 +94,16 @@ def fonte(decisao: JurisprudenceDecision, lote: dict[str, Path],
     return None
 
 
-def pendentes(law_firm_id: int, *, refazer: bool = False):
+def pendentes(law_firm_id: int, *, refazer: bool = False, homologacao_mista: bool = False):
     q = JurisprudenceDecision.query.filter(JurisprudenceDecision.law_firm_id == law_firm_id)
-    if not refazer:
+    if homologacao_mista:
+        # PRC-28: decisão de mérito que fala em homologação pode ter tese só
+        # homologada, que a leitura anterior marcou como favorável.
+        D = JurisprudenceDecision
+        q = q.filter(D.tipo_julgamento == norm.JULGAMENTO_MERITO,
+                     db.or_(*(coluna.ilike('%homolog%') for coluna in
+                              (D.motivo_resultado, D.resumo_executivo, D.ementa, D.texto_integral))))
+    elif not refazer:
         q = q.filter(JurisprudenceDecision.tipo_julgamento.is_(None))
     return q.order_by(JurisprudenceDecision.id)
 
@@ -110,10 +117,39 @@ def aplicar(decisao: JurisprudenceDecision, lido: dict) -> None:
         decisao.resultado_por_tese_json = norm.resultados_por_tese(lido.get('resultado_por_tese'))
 
 
+def aplicar_homologadas(decisao: JurisprudenceDecision, lido: dict) -> list[str]:
+    """Decisão mista (PRC-28): da nova leitura, só as teses que vieram como
+    homologadas; o resultado das outras fica como está. Devolve as que mudaram."""
+    if 'resultado_por_tese_json' in set(decisao.manual_fields_json or []):
+        return []
+    homologadas = {norm.chave(i['tese']) for i in norm.resultados_por_tese(lido.get('resultado_por_tese'))
+                   if i['resultado'] == norm.TESE_HOMOLOGADA}
+    if not homologadas:
+        return []
+    atual = [dict(i) for i in (decisao.resultado_por_tese_json or []) if isinstance(i, dict)]
+    vistas, mudaram = set(), []
+    for item in atual:
+        k = norm.chave(item.get('tese'))
+        vistas.add(k)
+        if k in homologadas and item.get('resultado') != norm.TESE_HOMOLOGADA:
+            item['resultado'] = norm.TESE_HOMOLOGADA
+            mudaram.append(item['tese'])
+    for tese in decisao.teses_brutas_json or []:
+        if norm.chave(tese) in homologadas and norm.chave(tese) not in vistas:
+            atual.append({'tese': tese, 'resultado': norm.TESE_HOMOLOGADA})
+            mudaram.append(tese)
+    if mudaram:
+        decisao.resultado_por_tese_json = atual
+    return mudaram
+
+
 def preencher(law_firm_id: int, *, gravar: bool = False, limite: Optional[int] = None,
-              refazer: bool = False, pastas: Optional[list[Path]] = None, workers: int = WORKERS_PADRAO,
+              refazer: bool = False, homologacao_mista: bool = False, pastas: Optional[list[Path]] = None, workers: int = WORKERS_PADRAO,
               agente=None, ao_progredir: Optional[Callable[[dict], None]] = None) -> dict:
     """Lê e grava o placar das decisões sem `tipo_julgamento` (todas, com `refazer`).
+
+    Com `homologacao_mista`, relê só as decisões de mérito que falam em
+    homologação e grava apenas as teses que vierem homologadas (PRC-28).
 
     Sem `gravar`, só conta de onde viria o texto de cada uma — não chama a IA.
     """
@@ -122,12 +158,12 @@ def preencher(law_firm_id: int, *, gravar: bool = False, limite: Optional[int] =
 
     lote = textos_do_lote(pastas if pastas is not None else [p for p in [pasta_do_lote()] if p])
     fila = arquivos_da_fila(law_firm_id)
-    decisoes = pendentes(law_firm_id, refazer=refazer).all()
+    decisoes = pendentes(law_firm_id, refazer=refazer, homologacao_mista=homologacao_mista).all()
     if limite:
         decisoes = decisoes[:limite]
 
     relatorio = {'decisoes': len(decisoes), 'por_origem': {}, 'sem_texto': [], 'gravadas': 0,
-                 'falhas': [], 'julgamento': {}, 'teses_com_resultado': 0}
+                 'falhas': [], 'julgamento': {}, 'teses_com_resultado': 0, 'mistas': []}
     tarefas = []
     for d in decisoes:
         f = fonte(d, lote, fila)
@@ -168,7 +204,12 @@ def preencher(law_firm_id: int, *, gravar: bool = False, limite: Optional[int] =
                 relatorio['falhas'].append({'id': decision_id, 'motivo': f'erro inesperado: {str(erro)[:200]}'})
                 continue
             decisao = db.session.get(JurisprudenceDecision, decision_id)
-            aplicar(decisao, lido)
+            if homologacao_mista:
+                mudaram = aplicar_homologadas(decisao, lido)
+                if mudaram:
+                    relatorio['mistas'].append({'id': decision_id, 'teses': mudaram})
+            else:
+                aplicar(decisao, lido)
             db.session.commit()
             relatorio['gravadas'] += 1
             j = decisao.tipo_julgamento or 'não informado'

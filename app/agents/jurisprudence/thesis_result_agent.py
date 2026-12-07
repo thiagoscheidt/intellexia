@@ -30,13 +30,14 @@ _SISTEMA = """Você é um assistente jurídico especializado em FAP (Fator Acide
    - MERITO: o julgador decidiu o pedido da empresa (acolheu ou rejeitou, no todo ou em parte).
    - HOMOLOGACAO DO RECONHECIMENTO: a União (ou o INSS) reconheceu a procedência do pedido e o juízo só homologou esse reconhecimento, sem decidir a tese.
    - SEM RESOLUCAO DE MERITO: extinção sem julgamento do mérito (ilegitimidade, perda do objeto, desistência, coisa julgada, litispendência, inadequação da via etc.).
-   Se a decisão homologa o reconhecimento de parte dos pedidos e julga o restante, é MERITO, e as teses reconhecidas pela União vão como NAO JULGADA.
+   Se a decisão homologa o reconhecimento de parte dos pedidos e julga o restante, é MERITO, e as teses reconhecidas pela União vão como HOMOLOGADA.
 
 2. resultado_por_tese: UMA linha para CADA tese da lista recebida, com o nome escrito EXATAMENTE como veio (não traduza, não corrija, não crie tese nova). Resultado daquela tese **para a empresa**:
    - FAVORAVEL: o pedido ligado à tese foi acolhido.
    - DESFAVORAVEL: o pedido ligado à tese foi rejeitado.
    - PARCIALMENTE FAVORAVEL: acolhido só em parte (por exemplo, alguns benefícios excluídos e outros não).
-   - NAO JULGADA: a decisão não decidiu aquela tese (prejudicada, não conhecida, homologada pelo reconhecimento da União, ou só mencionada).
+   - HOMOLOGADA: a União (ou o INSS) reconheceu o pedido ligado à tese e o juízo só homologou esse reconhecimento, sem decidir a tese ("a União concordou com a exclusão dos benefícios de trajeto", "homologo o reconhecimento"). Vale mesmo quando o juízo, na mesma decisão, julgou outras teses no mérito. Não use FAVORAVEL nesse caso: a exclusão veio da concordância da União, não do julgamento.
+   - NAO JULGADA: a decisão não decidiu aquela tese (prejudicada, não conhecida ou só mencionada).
    O resultado da decisão inteira NÃO vale para cada tese: uma sentença parcialmente favorável pode ter ganhado uma tese e perdido outra. Em embargos de declaração, a tese só tem resultado se os embargos a decidiram; senão, NAO JULGADA."""
 
 

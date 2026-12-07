@@ -178,7 +178,7 @@
           {% for original in d.teses_brutas_json or [] %}
           <div class="d-flex flex-wrap align-items-center gap-1 {{ 'mt-1' if not loop.first }}">
             <a class="tese-chip text-decoration-none" href="{{ url_for('jurisprudence.index', original=original) }}" title="ver as decisões com esta tese">{{ original }}</a>
-            {% if por_tese.get(original) %}<span class="res-pill res-{{ por_tese[original] if por_tese[original] != 'nao_julgada' else 'none' }}">{{ tese_labels[por_tese[original]] }}</span>{% endif %}
+            {% if por_tese.get(original) %}<span class="res-pill res-{{ por_tese[original] if por_tese[original] not in ('nao_julgada', 'homologada') else 'none' }}">{{ tese_labels[por_tese[original]] }}</span>{% endif %}
           </div>
           {% else %}—{% endfor %}
           {% if catalogo %}

@@ -281,8 +281,12 @@ JULGAMENTO_LABELS_CURTOS = {
 JULGAMENTOS_FORA_DO_PLACAR = (JULGAMENTO_HOMOLOGACAO, JULGAMENTO_SEM_MERITO)
 
 TESE_NAO_JULGADA = 'nao_julgada'
-TESE_LABELS = {**RESULTADO_LABELS, TESE_NAO_JULGADA: 'Não julgada'}
-TESE_LABELS_CURTOS = {**RESULTADO_LABELS_CURTOS, TESE_NAO_JULGADA: 'Não julgada'}
+# PRC-28 (30/11/2026): decisão mista — a União reconhece uma tese, o juízo só
+# homologa, e julga as outras no mérito. A decisão é de mérito, mas a tese
+# homologada não foi discutida: sai do placar dela como homologação.
+TESE_HOMOLOGADA = 'homologada'
+TESE_LABELS = {**RESULTADO_LABELS, TESE_HOMOLOGADA: 'Homologada', TESE_NAO_JULGADA: 'Não julgada'}
+TESE_LABELS_CURTOS = {**RESULTADO_LABELS_CURTOS, TESE_HOMOLOGADA: 'Homologada', TESE_NAO_JULGADA: 'Não julgada'}
 
 
 def tipo_julgamento(valor) -> Optional[str]:
@@ -308,6 +312,8 @@ def resultado_da_tese(valor) -> Optional[str]:
         return None
     if k.startswith('NAO JULGAD') or k.startswith('NAO APRECIAD') or k.startswith('PREJUDICAD'):
         return TESE_NAO_JULGADA
+    if k.startswith('HOMOLOG') or k.startswith('RECONHECID'):
+        return TESE_HOMOLOGADA
     if k.startswith('ACOLHID'):
         return RESULTADO_FAVORAVEL
     if k.startswith('REJEITAD'):
@@ -335,7 +341,7 @@ def resultados_por_tese(valor) -> list[dict]:
 def combinar_resultados(resultados: list[str]) -> Optional[str]:
     """Várias teses da mesma decisão no recorte → um resultado: todas
     favoráveis = favorável, todas desfavoráveis = desfavorável, o resto parcial.
-    Tese não julgada não pesa."""
+    Tese não julgada ou só homologada não pesa."""
     julgados = [r for r in resultados if r in RESULTADO_PESO]
     if not julgados:
         return None

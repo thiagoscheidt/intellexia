@@ -392,7 +392,8 @@ def jurisprudence_overview_handler(law_firm_id: int, app_public_url: str | None 
                        '(placar.homologacao, placar.sem_merito). Com tese no filtro, conta o resultado daquela '
                        'tese em cada decisão, não o da decisão inteira; decisão que ainda não tem resultado por '
                        'tese entra pelo resultado da decisão (placar.pela_decisao) e a que não julgou a tese '
-                       'fica fora (placar.tese_nao_julgada). Tese do catálogo só conta decisões cuja tese já '
+                       'fica fora (placar.tese_nao_julgada). Decisão de mérito em que a tese do filtro só teve o '
+                       'reconhecimento da União homologado também fica fora, como homologação. Tese do catálogo só conta decisões cuja tese já '
                        'foi ligada ao catálogo na correspondência de teses. favoraveis_mais_recentes segue a mesma '
                        'conta: com tese no filtro, é favorável naquela tese.'),
     }

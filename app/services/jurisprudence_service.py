@@ -342,7 +342,8 @@ def resultado_para_placar(julgamento: Optional[str], resultado: Optional[str],
                           resultado_por_tese, chaves: Optional[set]) -> tuple[Optional[str], str]:
     """Resultado que a decisão conta no placar e a situação dela.
 
-    Situação: ok | homologacao | sem_merito (fora: não houve julgamento da tese)
+    Situação: ok | homologacao | sem_merito (fora: não houve julgamento da tese;
+    homologacao também quando só a tese do recorte foi homologada, na decisão mista)
     | tese_nao_julgada (fora: a decisão não decidiu as teses do recorte) |
     pela_decisao (sem resultado por tese ainda: conta o da decisão inteira).
     `chaves` None = sem recorte por tese; `resultado_por_tese` é a lista
@@ -359,8 +360,13 @@ def resultado_para_placar(julgamento: Optional[str], resultado: Optional[str],
                     for i in (resultado_por_tese or []) if isinstance(i, dict) and norm.chave(i.get('tese'))}
     if not por_tese:
         return resultado, 'pela_decisao'
-    combinado = norm.combinar_resultados([por_tese[k] for k in chaves if k in por_tese])
+    do_recorte = [por_tese[k] for k in chaves if k in por_tese]
+    combinado = norm.combinar_resultados(do_recorte)
     if combinado is None:
+        # Decisão mista (PRC-28): a tese do recorte só teve o reconhecimento da
+        # União homologado — conta como homologação, mesmo a decisão sendo de mérito.
+        if norm.TESE_HOMOLOGADA in do_recorte:
+            return None, norm.JULGAMENTO_HOMOLOGACAO
         return None, 'tese_nao_julgada'
     return combinado, 'ok'
 
