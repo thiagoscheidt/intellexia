@@ -335,6 +335,14 @@ def test_imagem(usuarios, kb, pdf):
         caminho, _ = svc.imagem_do_print(a, kb.id, 1, baixar=baixar)
         check('sem permissão na pasta do cache, a imagem sai pela reserva',
               caminho.startswith(svc.DIR_CACHE_RESERVA) and os.path.isfile(caminho), caminho)
+        shutil.rmtree(svc.DIR_CACHE_RESERVA)
+        os.makedirs(os.path.join(svc.DIR_CACHE_RESERVA, str(a)))
+        os.chmod(svc.DIR_CACHE_RESERVA, 0o777)  # como se outro usuário tivesse criado aberta
+        try:
+            svc.imagem_do_print(a, kb.id, 1, baixar=baixar)
+            check('reserva aberta a outros usuários é recusada', False)
+        except svc.PrintIndisponivel as e:
+            check('reserva aberta a outros usuários é recusada', e.status == 503)
     finally:
         os.chmod(trancada, 0o755)
         shutil.rmtree(trancada, ignore_errors=True)

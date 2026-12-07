@@ -29,6 +29,7 @@ import hashlib
 import io
 import logging
 import os
+import stat
 import re
 import tempfile
 import threading
@@ -556,20 +557,38 @@ def _juntar(imagens: list) -> tuple[bytes, str]:
     return saida.getvalue(), 'jpeg'
 
 
+def _pasta_privada(pasta: str) -> bool:
+    """A reserva fica num diretório compartilhado (/tmp): só vale se for nossa,
+    não for link e ninguém mais puder ler ou gravar — senão outro usuário da
+    máquina poderia plantar imagens ou ler os prints dos clientes."""
+    try:
+        st = os.lstat(pasta)
+    except OSError:
+        return False
+    return (stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+            and st.st_uid == os.getuid() and not st.st_mode & 0o077)
+
+
 def _pasta_cache(law_firm_id: int) -> str:
     """Pasta do cache do escritório, criada se faltar; sem permissão em
-    ``instance/``, a reserva no diretório temporário."""
-    for raiz in (DIR_CACHE, DIR_CACHE_RESERVA):
-        pasta = os.path.join(raiz, str(int(law_firm_id)))
-        try:
-            os.makedirs(pasta, exist_ok=True)
-        except OSError:
-            continue
+    ``instance/``, a reserva privada no diretório temporário."""
+    pasta = os.path.join(DIR_CACHE, str(int(law_firm_id)))
+    try:
+        os.makedirs(pasta, exist_ok=True)
         if os.access(pasta, os.W_OK):
-            if raiz != DIR_CACHE:
-                logging.getLogger(__name__).warning(
-                    'prints das petições: sem permissão em %s, usando %s', DIR_CACHE, raiz)
             return pasta
+    except OSError:
+        pass
+    pasta = os.path.join(DIR_CACHE_RESERVA, str(int(law_firm_id)))
+    try:
+        os.makedirs(DIR_CACHE_RESERVA, mode=0o700, exist_ok=True)
+        os.makedirs(pasta, mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    if _pasta_privada(DIR_CACHE_RESERVA) and _pasta_privada(pasta):
+        logging.getLogger(__name__).warning(
+            'prints das petições: sem permissão em %s, usando %s', DIR_CACHE, DIR_CACHE_RESERVA)
+        return pasta
     raise PrintIndisponivel('Não foi possível gravar a imagem do print no servidor.', 503)
 
 
